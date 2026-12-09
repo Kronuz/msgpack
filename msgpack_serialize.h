@@ -60,25 +60,26 @@ inline std::string MsgPack::serialize() const {
 }
 
 
-inline MsgPack MsgPack::unserialize(const char* data, std::size_t len, std::size_t& off) {
-	return MsgPack(std::make_shared<Body>(Body::unpack_tag{}, data, len, off));
+inline MsgPack MsgPack::unserialize(const char* data, std::size_t len, std::size_t& off, std::shared_ptr<msgpack::zone> zone) {
+	const msgpack::object root = msgpack::unpack(*zone, data, len, off);
+	return MsgPack(std::move(zone), root);
 }
 
 
-inline MsgPack MsgPack::unserialize(std::string_view s, std::size_t& off) {
-	return unserialize(s.data(), s.size(), off);
+inline MsgPack MsgPack::unserialize(std::string_view s, std::size_t& off, std::shared_ptr<msgpack::zone> zone) {
+	return unserialize(s.data(), s.size(), off, std::move(zone));
 }
 
 
-inline MsgPack MsgPack::unserialize(const char* data, std::size_t len) {
+inline MsgPack MsgPack::unserialize(const char* data, std::size_t len, std::shared_ptr<msgpack::zone> zone) {
 	std::size_t off = 0;
-	return unserialize(data, len, off);
+	return unserialize(data, len, off, std::move(zone));
 }
 
 
-inline MsgPack MsgPack::unserialize(std::string_view s) {
+inline MsgPack MsgPack::unserialize(std::string_view s, std::shared_ptr<msgpack::zone> zone) {
 	std::size_t off = 0;
-	return unserialize(s, off);
+	return unserialize(s, off, std::move(zone));
 }
 
 

@@ -101,12 +101,13 @@ int main() {
 
 	{ MsgPackOld warm = MsgPackOld::unserialize(wire); MsgPack warm2 = MsgPack::unserialize(wire); }
 
-	// unserialize: one zone, not two: the second zone is an operator new and an 8 KB chunk
+	// unserialize: one zone, not two (the second zone is an operator new and an 8 KB chunk), and the root
+	// object in the zone, not in an allocation of its own
 	std::size_t old_read = count([&] { MsgPackOld v = MsgPackOld::unserialize(wire); });
 	std::size_t new_read = count([&] { MsgPack v = MsgPack::unserialize(wire); });
 	std::printf("unserialize: %zu allocations, was %zu\n", new_read, old_read);
-	CHECK(new_read + 2 == old_read);
-	CHECK(new_read <= 5);
+	CHECK(new_read + 3 == old_read);
+	CHECK(new_read <= 4);
 
 	MsgPackOld old_doc = MsgPackOld::unserialize(wire);
 	MsgPack new_doc = MsgPack::unserialize(wire);

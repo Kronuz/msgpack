@@ -194,7 +194,7 @@ inline std::size_t MsgPack::hash() const {
 				if (p->key.type != msgpack::type::STR) {
 					THROW(msgpack::type_error, "MAP keys must be of type STR");
 				}
-				auto val = MsgPack(std::make_shared<Body>(_body->_zone, _body->_base, _body, true, 0, nullptr, &p->val));
+				auto val = MsgPack(std::make_shared<Body>(_body->_zone, _body, true, 0, nullptr, &p->val));
 				static const std::hash<std::string_view> hasher;
 				hash ^= hasher(std::string_view(p->key.via.str.ptr, p->key.via.str.size));
 				hash ^= val.hash();

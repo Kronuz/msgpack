@@ -176,6 +176,13 @@ inline MsgPack::MsgPack(MsgPack&& other) noexcept
 }
 
 
+inline MsgPack::MsgPack(std::shared_ptr<msgpack::zone> zone, const msgpack::object& root)
+	: _body(std::make_shared<Body>(std::move(zone), root)),
+	  _const_body(_body.get())
+{
+}
+
+
 template <typename T, typename>
 inline MsgPack::MsgPack(T&& v)
 	: _body(std::make_shared<Body>(std::forward<T>(v))),

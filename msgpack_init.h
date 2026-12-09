@@ -50,8 +50,8 @@ inline MsgPack* MsgPack::_init_map(size_t pos) {
 			std::string_view str_key(p->key.via.str.ptr, p->key.via.str.size);
 			auto pit = _body->map.find(str_key);
 			if (pit == _body->map.end()) {
-				auto last_key = MsgPack(std::make_shared<Body>(_body->_zone, _body->_base, _body, true, 0, nullptr, &p->key));
-				auto last_val = MsgPack(std::make_shared<Body>(_body->_zone, _body->_base, _body, false, pos++, last_key._body, &p->val));
+				auto last_key = MsgPack(std::make_shared<Body>(_body->_zone, _body, true, 0, nullptr, &p->key));
+				auto last_val = MsgPack(std::make_shared<Body>(_body->_zone, _body, false, pos++, last_key._body, &p->val));
 				pit = _body->map.emplace(
 					std::piecewise_construct,
 					std::forward_as_tuple(std::move(str_key)),
@@ -122,7 +122,7 @@ inline MsgPack* MsgPack::_init_array(size_t pos) {
 		_body->array.reserve(_body->_capacity);
 		const auto pend = &_body->_obj->via.array.ptr[_body->_obj->via.array.size];
 		for (auto p = &_body->_obj->via.array.ptr[pos]; p < pend; ++p, ++pos) {
-			auto last_val = MsgPack(std::make_shared<Body>(_body->_zone, _body->_base, _body, false, pos, nullptr, p));
+			auto last_val = MsgPack(std::make_shared<Body>(_body->_zone, _body, false, pos, nullptr, p));
 			ret = &*_body->array.emplace(_body->array.end(), std::move(last_val));
 		}
 	} catch (...) {

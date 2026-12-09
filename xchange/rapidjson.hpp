@@ -25,10 +25,18 @@
 #pragma once
 
 #include <cmath>                 // for std::isfinite, std::isnan
+#include <cstdint>               // for std::int64_t, std::uint64_t
+#include <cstring>               // for std::memcpy
+#include <limits>                // for std::numeric_limits
 #include <string>                // for std::string
+#include <string_view>           // for std::string_view
+#include <vector>                // for std::vector
 
 #include "msgpack.hpp"           // for msgpack::object
 #include "rapidjson/document.h"  // for GenericDocument
+#include "rapidjson/encodedstream.h"  // for EncodedInputStream
+#include "rapidjson/memorystream.h"  // for MemoryStream
+#include "rapidjson/reader.h"    // for Reader
 #include "rapidjson/stringbuffer.h"  // for StringBuffer
 #include "rapidjson/writer.h"    // for Writer
 
@@ -117,6 +125,158 @@ namespace msgpack_wrapper {
 				return handler.Null();
 		}
 	}
+
+	// Builds msgpack objects in a zone from the handler calls of a RapidJSON Reader or of
+	// `GenericValue::Accept`, with no DOM: a value waits on `stack` until its array or map ends, and
+	// then the zone gets the array of its items. Only the zone and the stack are written. An integer is
+	// typed as the DOM conversion always typed it: NEGATIVE_INTEGER when it fits an int32, POSITIVE_INTEGER
+	// when it fits a uint32 only, NEGATIVE_INTEGER when it fits an int64, POSITIVE_INTEGER past that.
+	// A container past `max_depth` levels stops the parse (kParseErrorTermination).
+	class zone_handler {
+		msgpack::zone& _zone;
+		std::vector<msgpack::object>& _stack;
+		std::size_t _depth = 0;
+		const std::size_t _max_depth;
+
+		bool push(msgpack::type::object_type type) {
+			_stack.emplace_back().type = type;
+			return true;
+		}
+
+		bool negative(std::int64_t i) {
+			_stack.emplace_back();
+			_stack.back().type = msgpack::type::NEGATIVE_INTEGER;
+			_stack.back().via.i64 = i;
+			return true;
+		}
+
+		bool positive(std::uint64_t u) {
+			_stack.emplace_back();
+			_stack.back().type = msgpack::type::POSITIVE_INTEGER;
+			_stack.back().via.u64 = u;
+			return true;
+		}
+
+		bool str(const char* data, rapidjson::SizeType size) {
+			char* ptr = static_cast<char*>(_zone.allocate_no_align(size));
+			if (size != 0) {
+				std::memcpy(ptr, data, size);
+			}
+			_stack.emplace_back();
+			_stack.back().type = msgpack::type::STR;
+			_stack.back().via.str.ptr = ptr;
+			_stack.back().via.str.size = size;
+			return true;
+		}
+
+	public:
+		using Ch = char;
+
+		zone_handler(msgpack::zone& zone, std::vector<msgpack::object>& stack, std::size_t max_depth = std::numeric_limits<std::size_t>::max())
+			: _zone(zone), _stack(stack), _max_depth(max_depth) { }
+
+		bool Null() { return push(msgpack::type::NIL); }
+
+		bool Bool(bool b) {
+			push(msgpack::type::BOOLEAN);
+			_stack.back().via.boolean = b;
+			return true;
+		}
+
+		bool Int(int i) { return Int64(i); }
+		bool Uint(unsigned u) { return Uint64(u); }
+		bool Int64(std::int64_t i) { return i < 0 ? negative(i) : Uint64(static_cast<std::uint64_t>(i)); }
+
+		bool Uint64(std::uint64_t u) {
+			if (u <= static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
+				return negative(static_cast<std::int64_t>(u));
+			}
+			if (u <= std::numeric_limits<std::uint32_t>::max()) {
+				return positive(u);
+			}
+			if (u <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+				return negative(static_cast<std::int64_t>(u));
+			}
+			return positive(u);
+		}
+
+		bool Double(double d) {
+			push(msgpack::type::FLOAT);
+			_stack.back().via.f64 = d;
+			return true;
+		}
+
+		bool RawNumber(const Ch* data, rapidjson::SizeType size, bool) { return str(data, size); }
+		bool String(const Ch* data, rapidjson::SizeType size, bool) { return str(data, size); }
+		bool Key(const Ch* data, rapidjson::SizeType size, bool) { return str(data, size); }
+
+		bool StartObject() { return ++_depth <= _max_depth; }
+		bool StartArray() { return ++_depth <= _max_depth; }
+
+		bool EndObject(rapidjson::SizeType count) {
+			--_depth;
+			msgpack::object o;
+			o.type = msgpack::type::MAP;
+			o.via.map.size = count;
+			o.via.map.ptr = nullptr;
+			if (count != 0) {
+				auto* kv = static_cast<msgpack::object_kv*>(_zone.allocate_align(sizeof(msgpack::object_kv) * count));
+				const msgpack::object* p = _stack.data() + _stack.size() - 2 * std::size_t(count);
+				for (rapidjson::SizeType i = 0; i < count; ++i, p += 2) {
+					kv[i].key = p[0];
+					kv[i].val = p[1];
+				}
+				o.via.map.ptr = kv;
+				_stack.resize(_stack.size() - 2 * std::size_t(count));
+			}
+			_stack.push_back(o);
+			return true;
+		}
+
+		bool EndArray(rapidjson::SizeType count) {
+			--_depth;
+			msgpack::object o;
+			o.type = msgpack::type::ARRAY;
+			o.via.array.size = count;
+			o.via.array.ptr = nullptr;
+			if (count != 0) {
+				auto* items = static_cast<msgpack::object*>(_zone.allocate_align(sizeof(msgpack::object) * count));
+				std::memcpy(static_cast<void*>(items), _stack.data() + _stack.size() - count, sizeof(msgpack::object) * count);
+				o.via.array.ptr = items;
+				_stack.resize(_stack.size() - count);
+			}
+			_stack.push_back(o);
+			return true;
+		}
+	};
+
+	// Reads JSON text into msgpack objects in a caller's zone, with no DOM, accepting what
+	// `rapidjson::Document::Parse` accepts (RAPIDJSON_PARSE_DEFAULT_FLAGS) and typing what it reads as the
+	// DOM conversion does. Keep one per thread and reuse it: its stacks keep their capacity, so a document
+	// costs no heap allocation but the zone's chunks.
+	class json_unpacker {
+		rapidjson::Reader _reader;
+		std::vector<msgpack::object> _stack;
+		const std::size_t _max_depth;
+
+	public:
+		explicit json_unpacker(std::size_t max_depth = std::numeric_limits<std::size_t>::max())
+			: _max_depth(max_depth) { }
+
+		// Reads `json` into `zone` and sets `root` to its value. On an error `root` is unchanged and the zone
+		// may hold part of the document.
+		rapidjson::ParseResult unpack(msgpack::zone& zone, std::string_view json, msgpack::object& root) {
+			_stack.clear();
+			zone_handler handler(zone, _stack, _max_depth);
+			rapidjson::MemoryStream ms(json.data(), json.size());
+			rapidjson::EncodedInputStream<rapidjson::UTF8<>, rapidjson::MemoryStream> is(ms);
+			const rapidjson::ParseResult result = _reader.Parse<rapidjson::kParseDefaultFlags>(is, handler);
+			if (result) {
+				root = _stack.back();
+			}
+			return result;
+		}
+	};
 
 	inline std::string json_key(const msgpack::object& key) {
 		if (key.type == msgpack::type::FLOAT && !std::isfinite(key.via.f64)) {
@@ -268,92 +428,15 @@ namespace msgpack { MSGPACK_API_VERSION_NAMESPACE(MSGPACK_DEFAULT_API_NS) { name
 	};
 
 
+	// The DOM's own handler calls into the zone, through the handler that reads text.
 	template <typename Encoding, typename Allocator>
 	struct object_with_zone<rapidjson::GenericValue<Encoding, Allocator>> {
 		void operator()(msgpack::object::with_zone& o, rapidjson::GenericValue<Encoding, Allocator> const& v) const {
-			switch (v.GetType()) {
-				case rapidjson::kNullType:
-					o.type = type::NIL;
-					break;
-				case rapidjson::kFalseType:
-					o.type = type::BOOLEAN;
-					o.via.boolean = false;
-					break;
-				case rapidjson::kTrueType:
-					o.type = type::BOOLEAN;
-					o.via.boolean = true;
-					break;
-				case rapidjson::kObjectType: {
-					o.type = type::MAP;
-					if (v.ObjectEmpty()) {
-						o.via.map.ptr = nullptr;
-						o.via.map.size = 0;
-					} else {
-						unsigned sz = v.MemberCount();
-						object_kv* p = (object_kv*)o.zone.allocate_align(sizeof(object_kv)*sz);
-						object_kv* const pend = p + sz;
-						o.via.map.ptr = p;
-						o.via.map.size = sz;
-						typename rapidjson::GenericValue<Encoding, Allocator>::ConstMemberIterator it(v.MemberBegin());
-						do {
-							p->key = msgpack::object(it->name, o.zone);
-							p->val = msgpack::object(it->value, o.zone);
-							++p;
-							++it;
-						} while (p < pend);
-					}
-					break;
-				}
-				case rapidjson::kArrayType: {
-					o.type = type::ARRAY;
-					if (v.Empty()) {
-						o.via.array.ptr = nullptr;
-						o.via.array.size = 0;
-					} else {
-						msgpack::object* p = (msgpack::object*)o.zone.allocate_align(sizeof(msgpack::object)*v.Size());
-						msgpack::object* const pend = p + v.Size();
-						o.via.array.ptr = p;
-						o.via.array.size = v.Size();
-						typename rapidjson::GenericValue<Encoding, Allocator>::ConstValueIterator it(v.Begin());
-						do {
-							*p = msgpack::object(*it, o.zone);
-							++p;
-							++it;
-						} while (p < pend);
-					}
-					break;
-				}
-				case rapidjson::kStringType: {
-					o.type = type::STR;
-					unsigned size = v.GetStringLength();
-					char* ptr = (char*)o.zone.allocate_align(size);
-					memcpy(ptr, v.GetString(), size);
-					o.via.str.ptr = ptr;
-					o.via.str.size = size;
-					break;
-				}
-				case rapidjson::kNumberType:
-					if (v.IsInt()) {
-						o.type = type::NEGATIVE_INTEGER;
-						o.via.i64 = v.GetInt();
-					} else if (v.IsUint()) {
-						o.type = type::POSITIVE_INTEGER;
-						o.via.u64 = v.GetUint();
-					} else if (v.IsInt64()) {
-						o.type = type::NEGATIVE_INTEGER;
-						o.via.i64 = v.GetInt64();
-					} else if (v.IsUint64()) {
-						o.type = type::POSITIVE_INTEGER;
-						o.via.u64 = v.GetUint64();
-					} else if (v.IsDouble()) {
-						o.type = type::FLOAT;
-						o.via.f64 = v.GetDouble();
-					}
-					break;
-				default:
-					break;
-
-			}
+			std::vector<msgpack::object> stack;
+			msgpack_wrapper::zone_handler handler(o.zone, stack);
+			v.Accept(handler);
+			o.type = stack.back().type;
+			o.via = stack.back().via;
 		}
 	};
 

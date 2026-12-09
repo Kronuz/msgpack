@@ -123,6 +123,31 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	target_link_libraries(msgpack_unpacker_limits_test PRIVATE msgpack)
 	add_test(NAME msgpack_unpacker_limits COMMAND msgpack_unpacker_limits_test)
 
+	# Decoding into a caller's zone: json_unpacker and the DOM adaptor against the conversion they replace
+	# (test/frozen_dom.h), the depth limit, and the ownership rules of docs/mechanisms/zone-decode.md.
+	add_executable(msgpack_zone_decode_test test/zone_decode_test.cc)
+	target_link_libraries(msgpack_zone_decode_test PRIVATE msgpack)
+	target_include_directories(msgpack_zone_decode_test PRIVATE test)
+	add_test(NAME msgpack_zone_decode COMMAND msgpack_zone_decode_test)
+
+	# RESTORE-style NDJSON batches before and after the zone decode: allocations and time per document, and a
+	# digest of what each path decoded (test/zone_decode_corpus.cc). With no file it checks a built-in corpus.
+	# -DMSGPACK_BEFORE_DIR=<an older checkout> also builds the before path against that checkout's headers
+	# (msgpack_zone_decode_corpus_before), so the two binaries compare the code as it was and as it is.
+	add_executable(msgpack_zone_decode_corpus test/zone_decode_corpus.cc)
+	target_link_libraries(msgpack_zone_decode_corpus PRIVATE msgpack)
+	target_include_directories(msgpack_zone_decode_corpus PRIVATE test)
+	add_test(NAME msgpack_zone_decode_corpus COMMAND msgpack_zone_decode_corpus)
+	set(MSGPACK_BEFORE_DIR "" CACHE PATH "An older checkout to build the before path of msgpack_zone_decode_corpus against")
+	if(MSGPACK_BEFORE_DIR)
+		add_executable(msgpack_zone_decode_corpus_before test/zone_decode_corpus.cc "${MSGPACK_BEFORE_DIR}/msgpack_patcher.cc")
+		target_compile_definitions(msgpack_zone_decode_corpus_before PRIVATE ZONE_DECODE_BEFORE_ONLY
+			"RAPIDJSON_PARSE_DEFAULT_FLAGS=(kParseCommentsFlag|kParseTrailingCommasFlag|kParseNanAndInfFlag)")
+		target_include_directories(msgpack_zone_decode_corpus_before BEFORE PRIVATE "${MSGPACK_BEFORE_DIR}")
+		target_link_libraries(msgpack_zone_decode_corpus_before PRIVATE atomic-shared-ptr::atomic-shared-ptr enum_reflection::enum_reflection
+			strict_stox::strict_stox located_exception constexpr_phf hashes::hashes repr::repr rapidjson_headers)
+	endif()
+
 	# The value outlives the input buffer, the other values and the threads it came from.
 	find_package(Threads REQUIRED)
 	add_executable(msgpack_lifetime_test test/lifetime_test.cc)
@@ -137,6 +162,10 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 		target_link_libraries(msgpack_alloc_test PRIVATE msgpack)
 		target_include_directories(msgpack_alloc_test PRIVATE test)
 		add_test(NAME msgpack_alloc COMMAND msgpack_alloc_test)
+
+		add_executable(msgpack_zone_alloc_test test/zone_alloc_test.cc)
+		target_link_libraries(msgpack_zone_alloc_test PRIVATE msgpack)
+		add_test(NAME msgpack_zone_alloc COMMAND msgpack_zone_alloc_test)
 
 		add_executable(msgpack_hunt_alloc_test test/hunt_test.cc)
 		target_compile_definitions(msgpack_hunt_alloc_test PRIVATE HUNT_INJECT_ALLOC)
@@ -158,6 +187,14 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 		target_link_options(msgpack_unpacker_fuzz PRIVATE -fsanitize=fuzzer,address,undefined)
 		target_link_libraries(msgpack_unpacker_fuzz PRIVATE msgpack)
 		target_include_directories(msgpack_unpacker_fuzz PRIVATE test)
+
+		# json_unpacker against the DOM conversion it replaces (test/frozen_dom.h):
+		#   build-fuzz/msgpack_json_fuzz fuzz/corpus/json -max_total_time=300
+		add_executable(msgpack_json_fuzz fuzz/json_fuzz.cc)
+		target_compile_options(msgpack_json_fuzz PRIVATE -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined)
+		target_link_options(msgpack_json_fuzz PRIVATE -fsanitize=fuzzer,address,undefined)
+		target_link_libraries(msgpack_json_fuzz PRIVATE msgpack)
+		target_include_directories(msgpack_json_fuzz PRIVATE test)
 	endif()
 
 	# The benchmarks. OFF by default: the comparison libraries below are fetched only when it is ON, by the
