@@ -433,6 +433,7 @@ namespace msgpack { MSGPACK_API_VERSION_NAMESPACE(MSGPACK_DEFAULT_API_NS) { name
 	struct object_with_zone<rapidjson::GenericValue<Encoding, Allocator>> {
 		void operator()(msgpack::object::with_zone& o, rapidjson::GenericValue<Encoding, Allocator> const& v) const {
 			std::vector<msgpack::object> stack;
+			stack.reserve(32);   // one allocation for a document of up to 32 values pending at once
 			msgpack_wrapper::zone_handler handler(o.zone, stack);
 			v.Accept(handler);
 			o.type = stack.back().type;

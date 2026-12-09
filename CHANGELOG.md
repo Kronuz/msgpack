@@ -6,6 +6,28 @@ releases, so entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#msgpack) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-09
+
+### Added
+
+- `MsgPack(std::shared_ptr<msgpack::zone> zone, const msgpack::object& root)`: a value over a decoded root,
+  sharing its zone with no copy. `MsgPack::unserialize` takes the zone to read into as a last parameter; the
+  default is a zone of the value's own, as before.
+- `msgpack_wrapper::json_unpacker` (`xchange/rapidjson.hpp`): JSON text into a caller's zone with no DOM, the
+  same objects `MsgPack(rapidjson::Document)` gives, the same refusals as `Document::Parse`, and an optional
+  depth limit. Reused, it allocates nothing per document but the zone's chunks. See
+  `docs/mechanisms/zone-decode.md`; the numbers are in `docs/perf/zone-decode.md`.
+- `msgpack_zone_decode`, `msgpack_zone_alloc` and `msgpack_zone_decode_corpus` tests, and a libFuzzer target
+  for `json_unpacker` (`fuzz/json_fuzz.cc`).
+
+### Changed
+
+- A value's root object lives in its zone: one allocation fewer per value (`unserialize` of a 0.5 KB record
+  is 4 allocations, was 5).
+- `MsgPack(rapidjson::Document)` converts through `GenericValue::Accept` and the handler `json_unpacker`
+  uses, so text and DOM give the same objects by one path; it allocates the handler's stack (32 values,
+  then doubling) where the recursive copy allocated none, and the root header no longer has one of its own.
+
 ## 2026-11-03
 
 ### Fixed

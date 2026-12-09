@@ -1,7 +1,8 @@
 // Allocation counts of decoding into a zone (docs/mechanisms/zone-decode.md): no decode path allocates per node.
 //
 // - json_unpacker, warm, into a zone with room: 0 allocations for 10 nodes and for 10,000 (O5).
-// - unserialize into a caller's zone with room: 1 allocation (the value's body) for 10 nodes and for 10,000;
+// - unserialize into a caller's zone with room: 2 allocations (the value's body and the parser's stack of open
+//   containers, msgpack-c's) for 10 nodes and for 10,000;
 //   a value over a root already decoded: 1 (O2's count: the root's header is the zone's, not an allocation).
 // - unserialize with the default zone: what it allocates is freed with the value, two values share nothing (O4).
 // It replaces global operator new and counts ::malloc, ::realloc and ::free of msgpack::zone, so it is not built
@@ -118,7 +119,7 @@ int main() {
 		CHECK(view_count == 1);
 	}
 
-	// unserialize into a caller's zone: the body, whatever the size.
+	// unserialize into a caller's zone: the body and the parser's stack, whatever the size.
 	{
 		msgpack::zone scratch;
 		msgpack::object root;
@@ -132,8 +133,8 @@ int main() {
 		const std::size_t small_count = count([&] { MsgPack v = MsgPack::unserialize(small_wire, zone); });
 		const std::size_t large_count = count([&] { MsgPack v = MsgPack::unserialize(large_wire, zone); });
 		std::printf("unserialize into a zone: %zu allocations for %zu bytes, %zu for %zu bytes\n", small_count, small_wire.size(), large_count, large_wire.size());
-		CHECK(small_count == 1);
-		CHECK(large_count == 1);
+		CHECK(small_count == 2);
+		CHECK(large_count == 2);
 
 		// O4: the default zone is the value's own: everything it allocated goes with it.
 		const long long live = g_live;

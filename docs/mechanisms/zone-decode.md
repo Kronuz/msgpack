@@ -46,7 +46,7 @@ code and offset `Document::Parse` gives.
 | Rule | What holds | Test | Mutant |
 | --- | --- | --- | --- |
 | O1 | A value keeps its zone alive; the last value over a zone releases it | `zone_decode_test`: a `weak_ptr` to the zone outlives the caller's handle while a value lives, and expires with the last one | the zone constructor keeps a non-owning handle |
-| O2 | The root's header is the zone's: the caller's object can go at once, and making a value allocates its body only | `zone_decode_test` (the caller's header overwritten), `zone_alloc_test` (1 allocation) | the body points at the caller's object |
+| O2 | The root's header is the zone's: the caller's object can go at once, and making a value allocates its body only | `zone_decode_test` (the caller's header overwritten), `zone_alloc_test` (a value over a root: 1 allocation) | the body points at the caller's object |
 | O3 | A copy, constructed or assigned, owns a zone of its own: writing to it leaves the source as it was | `zone_decode_test` | the copy's object is the source's header, not a deep copy |
 | O4 | The default zone is the value's own: two values share nothing, and a value frees what it allocated | `zone_alloc_test` (live blocks back to where they were) | the default is one zone for every value |
 | O5 | Decoding writes the zone and the unpacker's own stacks only: nothing per node, nothing per document when warm | `zone_alloc_test` (0 allocations at 10 and 10,000 nodes) | a stack of its own per document |
@@ -67,9 +67,10 @@ only reads them there or copies (O3) what a thread edits.
 
 | Path | Allocations |
 | --- | --- |
-| `unserialize` with the default zone (0.5 KB record) | 4, was 5 (the root's header moved into the zone); 7 in the frozen implementation |
-| `unserialize` into a caller's zone with room, any size | 1 (the body) |
+| `unserialize` with the default zone (0.5 KB record) | 4 (body, zone, first chunk, unpack's stack), was 5 (the root's header had an allocation of its own); 7 in the frozen implementation |
+| `MsgPack(zone, root)` over a decoded root | 1 (the body) |
+| `unserialize` into a caller's zone with room, any size | 2 (the body, and the `std::vector` msgpack-c's `unpack` keeps its open containers on) |
 | `json_unpacker::unpack`, warm, zone with room, any size | 0 |
-| `MsgPack(rapidjson::Document)` | the body, the zone and its chunks, and the handler's stack (it grows by doubling) |
+| `MsgPack(rapidjson::Document)` | the body, the zone and its chunks, and the handler's stack (32 values reserved, then doubling) |
 
 The measured counts per document on speed-floor's corpora, and the decode time, are in `docs/perf/zone-decode.md`.

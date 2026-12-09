@@ -22,6 +22,11 @@ and code that shares Xapiand's value type.
   the same value.
 - **MessagePack on the wire.** `serialize()` writes the bytes and
   `MsgPack::unserialize()` reads them.
+- **Decode a batch into one zone.** `unserialize(bytes, zone)` and
+  `msgpack_wrapper::json_unpacker` (JSON text, no DOM) write into a zone the caller
+  owns, with no allocation per node; `MsgPack(zone, root)` is a value over a decoded
+  root that shares the zone and keeps it alive. Without a zone, a value gets its own.
+  See [`docs/mechanisms/zone-decode.md`](docs/mechanisms/zone-decode.md).
 - **JSON both ways.** `to_string()` and `as_document()` write JSON through
   RapidJSON, and reading accepts comments, trailing commas, and `NaN`/`Inf`. JSON
   has no NaN or Infinity, so `to_string()` writes a float that is NaN or infinite as
