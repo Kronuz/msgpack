@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Makes one commit per mutant on top of REF, as branch mutant/msgpack-zone-decode/NAME, without a checkout.
-usage: mutants.py REPO REF"""
+usage: mutants.py REPO REF [NAME ...]  (default: every mutant)"""
 import os, subprocess, sys, tempfile
 
 REPO, REF = sys.argv[1], sys.argv[2]
@@ -31,10 +31,13 @@ MUTANTS = {
         '\t\t\tif (u <= static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {\n\t\t\t\treturn positive(std::uint64_t(u)); (void)('),
     # Depth: the limit is not checked.
     'depth-unchecked': ('xchange/rapidjson.hpp', 'bool StartArray() { return ++_depth <= _max_depth; }', 'bool StartArray() { ++_depth; return true; }'),
+    # Packing: pack<MsgPack> forwards to operator<< on the same type, which resolves back to itself (msg-2).
+    'pack-recurses': ('msgpack_class.h', '\t\t\t\t\treturn o.pack(*v._const_body->_obj);\n', '\t\t\t\t\to << v;\n\t\t\t\t\treturn o;\n'),
 }
 
 base = git('rev-parse', REF)
-for name, (path, old, new) in MUTANTS.items():
+for name in sys.argv[3:] or MUTANTS:
+    path, old, new = MUTANTS[name]
     text = git('show', f'{base}:{path}') + '\n'
     assert text.count(old) == 1, (name, text.count(old))
     blob = git('hash-object', '-w', '--stdin', input=text.replace(old, new))
@@ -44,6 +47,6 @@ for name, (path, old, new) in MUTANTS.items():
         mode = git('ls-tree', base, path).split()[0]
         git('update-index', '--cacheinfo', f'{mode},{blob},{path}', env=env)
         tree = git('write-tree', env=env)
-    commit = git('commit-tree', tree, '-p', base, '-m', f'mutant {name}: {path}\n\nReverts one ownership or decode rule of docs/mechanisms/zone-decode.md; a test must fail.')
+    commit = git('commit-tree', tree, '-p', base, '-m', f'mutant {name}: {path}\n\nReverts one rule of docs/mechanisms/zone-decode.md or one fix; a test must fail.')
     git('update-ref', f'refs/heads/mutant/msgpack-zone-decode/{name}', commit)
     print(name, commit[:12])

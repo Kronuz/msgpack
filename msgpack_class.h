@@ -681,8 +681,7 @@ namespace msgpack {
 			struct pack<MsgPack> {
 				template <typename Stream>
 				msgpack::packer<Stream>& operator()(msgpack::packer<Stream>& o, const MsgPack& v) const {
-					o << v;
-					return o;
+					return o.pack(*v._const_body->_obj);
 				}
 			};
 

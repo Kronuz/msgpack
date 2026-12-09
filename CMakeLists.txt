@@ -130,33 +130,15 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	target_include_directories(msgpack_zone_decode_test PRIVATE test)
 	add_test(NAME msgpack_zone_decode COMMAND msgpack_zone_decode_test)
 
-	# RESTORE-style NDJSON batches before and after the zone decode: allocations and time per document, and a
-	# digest of what each path decoded (test/zone_decode_corpus.cc). With no file it checks a built-in corpus.
-	# -DMSGPACK_BEFORE_DIR=<an older checkout> also builds the before path against that checkout's headers
-	# (msgpack_zone_decode_corpus_before), so the two binaries compare the code as it was and as it is.
-	add_executable(msgpack_zone_decode_corpus test/zone_decode_corpus.cc)
-	target_link_libraries(msgpack_zone_decode_corpus PRIVATE msgpack)
-	target_include_directories(msgpack_zone_decode_corpus PRIVATE test)
-	add_test(NAME msgpack_zone_decode_corpus COMMAND msgpack_zone_decode_corpus)
-	set(MSGPACK_BEFORE_DIR "" CACHE PATH "An older checkout to build the before path of msgpack_zone_decode_corpus against")
-	if(MSGPACK_BEFORE_DIR)
-		add_executable(msgpack_zone_decode_corpus_before test/zone_decode_corpus.cc "${MSGPACK_BEFORE_DIR}/msgpack_patcher.cc")
-		target_compile_definitions(msgpack_zone_decode_corpus_before PRIVATE ZONE_DECODE_BEFORE_ONLY
-			"RAPIDJSON_PARSE_DEFAULT_FLAGS=(kParseCommentsFlag|kParseTrailingCommasFlag|kParseNanAndInfFlag)")
-		target_include_directories(msgpack_zone_decode_corpus_before BEFORE PRIVATE "${MSGPACK_BEFORE_DIR}")
-		target_link_libraries(msgpack_zone_decode_corpus_before PRIVATE atomic-shared-ptr::atomic-shared-ptr enum_reflection::enum_reflection
-			strict_stox::strict_stox located_exception constexpr_phf hashes::hashes repr::repr rapidjson_headers)
-	endif()
-
 	# The value outlives the input buffer, the other values and the threads it came from.
 	find_package(Threads REQUIRED)
 	add_executable(msgpack_lifetime_test test/lifetime_test.cc)
 	target_link_libraries(msgpack_lifetime_test PRIVATE msgpack Threads::Threads)
 	add_test(NAME msgpack_lifetime COMMAND msgpack_lifetime_test)
 
-	# Allocation counts against the frozen implementation, and the hunt with allocations that fail. They
-	# replace global operator new, which the address, thread and memory sanitizer runtimes also define,
-	# so they are not built under those (UBSan alone is fine).
+	# Allocation counts against the frozen implementation, the hunt with allocations that fail, and the
+	# zone decode's corpus A/B. They replace global operator new, which the address, thread and memory
+	# sanitizer runtimes also define, so they are not built under those (UBSan alone is fine).
 	if(NOT "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${CMAKE_BUILD_TYPE}} ${CMAKE_EXE_LINKER_FLAGS}" MATCHES "sanitize=[a-z,]*(address|thread|memory)")
 		add_executable(msgpack_alloc_test test/alloc_test.cc)
 		target_link_libraries(msgpack_alloc_test PRIVATE msgpack)
@@ -172,6 +154,24 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 		target_link_libraries(msgpack_hunt_alloc_test PRIVATE msgpack)
 		target_include_directories(msgpack_hunt_alloc_test PRIVATE test)
 		add_test(NAME msgpack_hunt_alloc COMMAND msgpack_hunt_alloc_test)
+
+		# RESTORE-style NDJSON batches before and after the zone decode: allocations and time per document, and a
+		# digest of what each path decoded (test/zone_decode_corpus.cc). With no file it checks a built-in corpus.
+		# -DMSGPACK_BEFORE_DIR=<an older checkout> also builds the before path against that checkout's headers
+		# (msgpack_zone_decode_corpus_before), so the two binaries compare the code as it was and as it is.
+		add_executable(msgpack_zone_decode_corpus test/zone_decode_corpus.cc)
+		target_link_libraries(msgpack_zone_decode_corpus PRIVATE msgpack)
+		target_include_directories(msgpack_zone_decode_corpus PRIVATE test)
+		add_test(NAME msgpack_zone_decode_corpus COMMAND msgpack_zone_decode_corpus)
+		set(MSGPACK_BEFORE_DIR "" CACHE PATH "An older checkout to build the before path of msgpack_zone_decode_corpus against")
+		if(MSGPACK_BEFORE_DIR)
+			add_executable(msgpack_zone_decode_corpus_before test/zone_decode_corpus.cc "${MSGPACK_BEFORE_DIR}/msgpack_patcher.cc")
+			target_compile_definitions(msgpack_zone_decode_corpus_before PRIVATE ZONE_DECODE_BEFORE_ONLY
+				"RAPIDJSON_PARSE_DEFAULT_FLAGS=(kParseCommentsFlag|kParseTrailingCommasFlag|kParseNanAndInfFlag)")
+			target_include_directories(msgpack_zone_decode_corpus_before BEFORE PRIVATE "${MSGPACK_BEFORE_DIR}")
+			target_link_libraries(msgpack_zone_decode_corpus_before PRIVATE atomic-shared-ptr::atomic-shared-ptr enum_reflection::enum_reflection
+				strict_stox::strict_stox located_exception constexpr_phf hashes::hashes repr::repr rapidjson_headers)
+		endif()
 	endif()
 
 	add_executable(msgpack_demo examples/demo.cc)

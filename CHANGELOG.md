@@ -27,6 +27,14 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 - `MsgPack(rapidjson::Document)` converts through `GenericValue::Accept` and the handler `json_unpacker`
   uses, so text and DOM give the same objects by one path; it allocates the handler's stack (32 values,
   then doubling) where the recursive copy allocated none, and the root header no longer has one of its own.
+- `msgpack_zone_decode_corpus` replaces global `operator new`, so it builds only where the other
+  allocation-counting tests do (not under the address, thread or memory sanitizers).
+
+### Fixed
+
+- Packing a `MsgPack` (`packer::pack`, `msgpack::pack`, a `MsgPack` inside a packed container) writes the
+  bytes `serialize()` gives. The `pack<MsgPack>` adaptor called `operator<<` on the same value, which
+  resolved back to the adaptor, so the value packed nothing (or recursed until the stack ran out).
 
 ## 2026-11-03
 

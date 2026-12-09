@@ -6,7 +6,8 @@
 // text the DOM refuses is refused with the same code at the same offset. Depth: a container past the limit stops
 // the parse, and a deep text does not reach the reader's recursion. Ownership: rules O1 to O3 (the zone lives as
 // long as a value over it, the root's header is the zone's, a copy owns a zone of its own), which hold under
-// AddressSanitizer too; O4 and O5 count allocations and are in zone_alloc_test.cc.
+// AddressSanitizer too; O4 and O5 count allocations and are in zone_alloc_test.cc. Packing: a value packs the
+// bytes serialize() gives.
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -14,6 +15,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "msgpack.h"
@@ -288,6 +290,34 @@ void test_batch() {
 	std::printf("batch OK\n");
 }
 
+// Packing a value (pk.pack, msgpack::pack, inside a container) writes the bytes serialize() gives, for an owned
+// value, a view over a zone's root and a member of either: pack<MsgPack> packs the value's object.
+void test_pack_writes_serialize() {
+	auto zone = std::make_shared<msgpack::zone>();
+	msgpack_wrapper::json_unpacker unpacker;
+	msgpack::object root;
+	CHECK(unpacker.unpack(*zone, document, root));
+	const MsgPack view(zone, root);
+	const MsgPack owned = {{"name", "Neo"}, {"items", {1, -2, 3.5, nullptr, true}}};
+	for (const MsgPack* v : {&view, &owned, &view.at("a"), &owned.at("items")}) {
+		const std::string wire = v->serialize();
+		CHECK(wire.size() > 1);
+		msgpack::sbuffer a;
+		msgpack::packer<msgpack::sbuffer> pk(&a);
+		pk.pack(*v);
+		CHECK(std::string(a.data(), a.size()) == wire);
+		msgpack::sbuffer b;
+		msgpack::pack(b, *v);
+		CHECK(std::string(b.data(), b.size()) == wire);
+		msgpack::sbuffer c;
+		msgpack::pack(c, std::vector<MsgPack>{*v, *v});
+		CHECK(std::string(c.data(), c.size()) == "\x92" + wire + wire);
+		const MsgPack both = MsgPack::unserialize(std::string_view(c.data(), c.size()));
+		CHECK(both.size() == 2u && both.at(0) == *v && both.at(1) == *v);
+	}
+	std::printf("pack OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -297,6 +327,7 @@ int main() {
 	test_root_header_is_the_zones();
 	test_copy_owns_its_zone();
 	test_batch();
+	test_pack_writes_serialize();
 	std::printf("zone decode OK\n");
 	return 0;
 }
