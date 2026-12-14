@@ -4,6 +4,7 @@
 //   before       a rapidjson::Document per line and a MsgPack per document (Request::append today)
 //   after        one json_unpacker, one zone per batch, the roots kept by value
 //   after+view   as after, and a MsgPack over each root
+//   +write       before and after+view, and one write per document (a key set): the view's first write copies
 //
 // usage: msgpack_zone_decode_corpus [--rounds N] [--batch N] [--chunk BYTES] FILE...
 // With no file it reads a small built-in corpus, checks identity and prints nothing else of note (ctest).
@@ -102,7 +103,7 @@ struct Run {
 using Lines = std::vector<std::string_view>;
 
 // Request::append today: a Document per line, a MsgPack per document, the batch's values freed at its end.
-Run before(const Lines& lines, std::size_t batch, bool digest) {
+Run before(const Lines& lines, std::size_t batch, bool write, bool digest) {
 	Run run;
 	Digest d;
 	const std::size_t a0 = g_allocations;
@@ -117,6 +118,9 @@ Run before(const Lines& lines, std::size_t batch, bool digest) {
 				continue;
 			}
 			objects.emplace_back(rdoc);
+			if (write) {
+				objects.back()["_write"] = 1;
+			}
 		}
 		run.docs += objects.size();
 		if (digest) {
@@ -131,8 +135,9 @@ Run before(const Lines& lines, std::size_t batch, bool digest) {
 }
 
 #ifndef ZONE_DECODE_BEFORE_ONLY
-// One unpacker, one zone per batch freed at its end; with `view`, a MsgPack over each root as well.
-Run after(const Lines& lines, std::size_t batch, std::size_t chunk, bool view, bool digest) {
+// One unpacker, one zone per batch freed at its end; with `view`, a MsgPack over each root as well, and with
+// `write`, one write through each (the digest is then the written values').
+Run after(const Lines& lines, std::size_t batch, std::size_t chunk, bool view, bool write, bool digest) {
 	Run run;
 	Digest d;
 	const std::size_t a0 = g_allocations;
@@ -152,10 +157,18 @@ Run after(const Lines& lines, std::size_t batch, std::size_t chunk, bool view, b
 				continue;
 			}
 			roots.push_back(root);
-			if (view) docs.emplace_back(zone, root);
+			if (view) {
+				docs.emplace_back(zone, root);
+				if (write) {
+					docs.back()["_write"] = 1;
+				}
+			}
 		}
 		run.docs += roots.size();
-		if (digest) {
+		if (digest && write) {
+			msgpack::zone written;
+			for (const auto& o : docs) d.object(msgpack::object(o, written));
+		} else if (digest) {
 			for (const auto& o : roots) d.object(o);
 		}
 		docs.clear();
@@ -251,32 +264,41 @@ int main(int argc, char** argv) {
 		std::printf("corpus %s lines %zu batch %zu chunk %zu rounds %zu\n", name.c_str(), lines.size(), batch, chunk, rounds);
 		// Timed rounds, the order turned each round so neither path always runs on a warm heap; then one
 		// untimed run per path for its digest.
-		std::vector<Run> b, a, v;
+		std::vector<Run> b, bw, a, v, w;
 		for (std::size_t r = 0; r < rounds; ++r) {
 #ifndef ZONE_DECODE_BEFORE_ONLY
 			if (r % 2) {
-				v.push_back(after(lines, batch, chunk, true, false));
-				a.push_back(after(lines, batch, chunk, false, false));
-				b.push_back(before(lines, batch, false));
+				w.push_back(after(lines, batch, chunk, true, true, false));
+				v.push_back(after(lines, batch, chunk, true, false, false));
+				a.push_back(after(lines, batch, chunk, false, false, false));
+				bw.push_back(before(lines, batch, true, false));
+				b.push_back(before(lines, batch, false, false));
 			} else {
-				b.push_back(before(lines, batch, false));
-				a.push_back(after(lines, batch, chunk, false, false));
-				v.push_back(after(lines, batch, chunk, true, false));
+				b.push_back(before(lines, batch, false, false));
+				bw.push_back(before(lines, batch, true, false));
+				a.push_back(after(lines, batch, chunk, false, false, false));
+				v.push_back(after(lines, batch, chunk, true, false, false));
+				w.push_back(after(lines, batch, chunk, true, true, false));
 			}
 #else
-			b.push_back(before(lines, batch, false));
+			b.push_back(before(lines, batch, false, false));
+			bw.push_back(before(lines, batch, true, false));
 #endif
 		}
-		const std::uint64_t before_digest = before(lines, batch, true).digest;
+		const std::uint64_t before_digest = before(lines, batch, false, true).digest;
+		const std::uint64_t before_write_digest = before(lines, batch, true, true).digest;
 		report("before", b, before_digest);
+		report("before+write", bw, before_write_digest);
 #ifndef ZONE_DECODE_BEFORE_ONLY
-		const std::uint64_t after_digest = after(lines, batch, chunk, false, true).digest;
-		const std::uint64_t view_digest = after(lines, batch, chunk, true, true).digest;
+		const std::uint64_t after_digest = after(lines, batch, chunk, false, false, true).digest;
+		const std::uint64_t view_digest = after(lines, batch, chunk, true, false, true).digest;
+		const std::uint64_t write_digest = after(lines, batch, chunk, true, true, true).digest;
 		report("after", a, after_digest);
 		report("after+view", v, view_digest);
+		report("after+write", w, write_digest);
 		const std::size_t bad = mismatches(lines);
 		std::printf("identity %s: %zu of %zu documents differ from the DOM conversion\n", bad ? "FAIL" : "ok", bad, lines.size());
-		if (bad || after_digest != before_digest || view_digest != before_digest) {
+		if (bad || after_digest != before_digest || view_digest != before_digest || write_digest != before_write_digest) {
 			std::printf("FAIL: the paths decoded different documents\n");
 			status = 1;
 		}
