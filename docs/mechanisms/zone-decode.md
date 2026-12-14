@@ -5,22 +5,29 @@
 
 ## The model
 
-Every `MsgPack` is a node of a tree of `msgpack::object`s in a `msgpack::zone` it shares through a
-`std::shared_ptr`. A root keeps its own object (the 24-byte header) in that zone too, so the zone alone keeps
-the tree alive; children share their root's zone. There is one way to make a value from decoded objects:
+A `MsgPack` is a tree of `msgpack::object`s in a `msgpack::zone` it holds through a `std::shared_ptr`, and is one
+of two kinds:
+
+- owned: the zone is the value's alone (`unserialize(bytes)`, `MsgPack(v)`, any copy). Writes edit the tree in
+  place, as a `MsgPack` always did.
+- view: the zone is the caller's and may hold other documents and other views (`MsgPack(zone, root)`,
+  `unserialize(bytes, zone)`). The tree is read-only: the first write through any node copies the whole tree
+  into a zone of the value's own, and the value is owned from then on (copy on write, O6).
+
+Either way the root's 24-byte header is a member of the value's body, never in the zone, so making a value writes
+nothing shared (O2). Children are bodies over objects in the tree, made lazily and kept in their parent's index.
 
 ```text
-MsgPack(std::shared_ptr<msgpack::zone> zone, const msgpack::object& root)
-    the root's header is copied into the zone; the tree under it is shared, not copied
-MsgPack::unserialize(bytes, zone = std::make_shared<msgpack::zone>())
-    = MsgPack(zone, msgpack::unpack(*zone, bytes))
-json_unpacker::unpack(zone, text, root)        JSON text into the zone, no DOM
-MsgPack(rapidjson::Document)                    the DOM's Accept() into the same handler, in the value's own zone
+MsgPack(std::shared_ptr<msgpack::zone> zone, const msgpack::object& root)    a view; no copy, no zone write
+MsgPack::unserialize(bytes)                     owned: a zone of its own, decoded into
+MsgPack::unserialize(bytes, zone)               = MsgPack(zone, msgpack::unpack(*zone, bytes)), a view
+json_unpacker::unpack(zone, text, root)         JSON text into the zone, no DOM
+MsgPack(rapidjson::Document)                    owned: the DOM's Accept() into the same handler
 ```
 
-Today's owned value is the default: `unserialize` without a zone makes a zone of the value's own, as before.
 A batch passes one zone to every document, keeps the roots (`msgpack::object` by value, 24 bytes each), makes
-a `MsgPack` over a root only where it needs one, and frees the zone with its last value.
+a view over a root where it needs one, and frees the zone with its last value. Kept roots and every view read the
+documents as decoded for the zone's whole life; an edit lives in the editing value's own zone.
 
 ## JSON without a DOM
 
@@ -46,29 +53,47 @@ code and offset `Document::Parse` gives.
 | Rule | What holds | Test | Mutant |
 | --- | --- | --- | --- |
 | O1 | A value keeps its zone alive; the last value over a zone releases it | `zone_decode_test`: a `weak_ptr` to the zone outlives the caller's handle while a value lives, and expires with the last one | the zone constructor keeps a non-owning handle |
-| O2 | The root's header is the zone's: the caller's object can go at once, and making a value allocates its body only | `zone_decode_test` (the caller's header overwritten), `zone_alloc_test` (a value over a root: 1 allocation) | the body points at the caller's object |
+| O2 | Making a value writes nothing into the zone: the root's header is the value's (a member of its body), so the caller's object can go at once and threads that each view their own root share no memory but the tree they read | `zone_alloc_test` (a view: 1 allocation, and the zone hands out the next byte it would have), `zone_threads_test` under TSan (N threads, each a view over its own root of one zone, read every node) | the header is allocated in the zone |
 | O3 | A copy, constructed or assigned, owns a zone of its own: writing to it leaves the source as it was | `zone_decode_test` | the copy's object is the source's header, not a deep copy |
 | O4 | The default zone is the value's own: two values share nothing, and a value frees what it allocated | `zone_alloc_test` (live blocks back to where they were) | the default is one zone for every value |
 | O5 | Decoding writes the zone and the unpacker's own stacks only: nothing per node, nothing per document when warm | `zone_alloc_test` (0 allocations at 10 and 10,000 nodes) | a stack of its own per document |
+| O6 | A view's first write, through any of its nodes, copies its tree into a zone of its own first; the write lands there. No other view and no kept root sees it | `zone_decode_test`: two views over one root, each grows and shrinks a nested node (the review's sequence), the other and the root read as decoded; erase and set through a view while the root is kept; a node held across the copy writes the copy | the write edits the shared tree |
+| O7 | Reading a view writes nothing shared: building a map's index over a repeated key, which rewrites the map (the last value wins), is a write and copies first (O6) | `zone_decode_test`: a view over `{"a":1,"a":2}` reads `a` as 2, the kept root still has both entries | the repeated key is folded in the shared tree |
 
-A zone has one writer at a time, as a single `MsgPack` tree always had: a write through any value over the zone
-allocates in it, and a decode into it allocates in it. A batch that hands documents to several threads either
-only reads them there or copies (O3) what a thread edits.
+A view is read-only and copies on its first write, so a batch can hand its documents to any number of threads
+that each read their own views. One value is still one writer at a time, as a single `MsgPack` tree always was;
+decoding into a zone is a write of the zone and has one writer at a time.
 
-## Lifecycle of a batch's zone
+What the first write costs: one zone (one allocation, with its first 8 KB chunk), more chunks only for a tree
+past that, one deep copy of the tree (`msgpack::object(root, zone)`, as O3's copy), and a walk of the bodies
+already made to point them at the copy. A value written many times pays it once. A caller that decodes to edit
+decodes owned (`unserialize(bytes)`) and pays nothing extra.
 
-| State \ event | decode a document | make a value over a root | write through a value | copy a value | drop a value | drop the batch's handle |
-| --- | --- | --- | --- | --- | --- | --- |
-| held by the batch only | zone grows, root returned | value shares the zone (+1 reference) | - | - | - | zone freed |
-| held by the batch and values | zone grows | +1 reference | allocates in the zone; that value's tree changes | new zone, the copy's own | -1 reference | values keep the zone |
-| held by values only | (no handle to decode with) | from another value's object only | as above | as above | -1; the last frees the zone | - |
+## Lifecycle of a value
+
+| Kind \ event | make | read a node (index built lazily) | index meets a repeated key | write through any node | copy | move | drop |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| view (caller's zone) | `MsgPack(zone, root)`: body with the header, +1 zone reference; nothing in the zone | builds bodies in the value only; tree, zone and roots untouched | as a write | copy the tree into a new own zone, repoint every body made, -1 shared zone reference; then the write, as owned | a new owned value | the body moves, still a view | -1 zone reference; the last frees the zone |
+| owned (own zone) | `unserialize(bytes)`, `MsgPack(v)`, a copy, or a view after its first write | as for a view | folds the key in its own tree | edits its own tree in place, allocates in its own zone | a new owned value | the body moves | frees its zone |
+
+Every body made over the tree carries its kind. The copy repoints the bodies reachable from the root through
+the indexes (keys and values). A body held outside them (a child moved out of its parent's index) is not
+repointed, still a view after the copy, and its write is refused (`msgpack::const_error`) rather than landing in
+the shared tree.
+
+| Batch zone \ event | decode a document | make a view | a view's first write | drop the batch's handle |
+| --- | --- | --- | --- | --- |
+| held by the batch only | zone grows, root returned | +1 reference, zone unchanged | - | zone freed |
+| held by the batch and views | zone grows (one writer) | +1 reference | that view leaves: -1 reference, zone unchanged | views keep it |
+| held by views only | (no handle to decode with) | from a kept root, while a view keeps the zone | as above | - |
 
 ## Allocations
 
 | Path | Allocations |
 | --- | --- |
-| `unserialize` with the default zone (0.5 KB record) | 4 (body, zone, first chunk, unpack's stack), was 5 (the root's header had an allocation of its own); 7 in the frozen implementation |
-| `MsgPack(zone, root)` over a decoded root | 1 (the body) |
+| `unserialize` with the default zone (0.5 KB record) | 4 (body, zone, first chunk, unpack's stack), was 5 before this quest; 7 in the frozen implementation |
+| `MsgPack(zone, root)` over a decoded root | 1 (the body); nothing in the zone |
+| A view's first write (0.5 KB record) | the zone and its first chunk, then the write's own; measured in `zone_alloc_test` |
 | `unserialize` into a caller's zone with room, any size | 2 (the body, and the `std::vector` msgpack-c's `unpack` keeps its open containers on) |
 | `json_unpacker::unpack`, warm, zone with room, any size | 0 |
 | `MsgPack(rapidjson::Document)` | the body, the zone and its chunks, and the handler's stack (32 values reserved, then doubling) |
