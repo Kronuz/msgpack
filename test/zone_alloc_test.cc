@@ -6,7 +6,8 @@
 //   a value over a root already decoded: 1, its body; making and reading it takes nothing from the zone (O2).
 // - a view's first write: the zone it copies into, and the copy's bookkeeping; its second write is an owned
 //   value's (O6).
-// - unserialize with the default zone: what it allocates is freed with the value, two values share nothing (O4).
+// - unserialize with the default zone: what it allocates is freed with the value, two values share nothing, and
+//   freeing one leaves the other intact (O4).
 // It replaces global operator new and counts ::malloc, ::realloc and ::free of msgpack::zone, so it is not built
 // under the address, thread or memory sanitizers.
 #ifndef NDEBUG
@@ -173,6 +174,22 @@ int main() {
 			CHECK(b.at("record0").at("name").str() != "changed");
 		}
 		std::printf("default zone: %lld blocks live after the values went\n", g_live - live);
+		CHECK(g_live == live);
+
+		// O4, one after another, past a zone chunk: freeing the second frees all it took and leaves the first intact.
+		{
+			MsgPack a = MsgPack::unserialize(large_wire);
+			const std::string a_text = a.to_string();
+			const long long with_a = g_live;
+			{
+				MsgPack b = MsgPack::unserialize(large_wire);
+				CHECK(g_live > with_a);
+				b["record0"]["name"] = "changed";
+			}
+			std::printf("default zone, a second large value gone: %lld blocks left of it\n", g_live - with_a);
+			CHECK(g_live == with_a);
+			CHECK(a.to_string() == a_text);
+		}
 		CHECK(g_live == live);
 	}
 

@@ -1,6 +1,7 @@
 // Threads that each view their own roots of one zone and read every node share nothing but the tree they
 // read (O2, O7 in docs/mechanisms/zone-decode.md): run under ThreadSanitizer, a write to shared memory is a
-// report. Each thread's reads must equal the owned values decoded from the same text.
+// report. Each thread's reads must equal the owned values decoded from the same text. Threads that unserialize
+// with the default zone share no zone (O4).
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -59,6 +60,37 @@ int main() {
 	}
 	char* const after = static_cast<char*>(zone->allocate_no_align(1));
 	CHECK(after == before + 1);
+
+	// O4: threads that each unserialize with the default zone own a zone each: they allocate nothing shared, and a
+	// value freed on one thread leaves the others' intact.
+	std::vector<std::string> wires(documents);
+	for (int i = 0; i < documents; ++i) {
+		wires[i] = MsgPack(std::make_shared<msgpack::zone>(), roots[i]).serialize();
+	}
+	workers.clear();
+	std::vector<int> owned_failures(threads);
+	for (int t = 0; t < threads; ++t) {
+		workers.emplace_back([&, t] {
+			for (int rep = 0; rep < 20; ++rep) {
+				std::vector<MsgPack> kept;
+				for (int i = t; i < documents; i += threads) {
+					kept.push_back(MsgPack::unserialize(wires[i]));
+					(void)kept.back().at("tags").at(2).at("k");
+					MsgPack dropped = MsgPack::unserialize(wires[i]);
+					dropped["id"] = -1;
+				}
+				for (std::size_t k = 0; k < kept.size(); ++k) {
+					owned_failures[t] += kept[k].to_string() != expected[t + int(k) * threads];
+				}
+			}
+		});
+	}
+	for (auto& w : workers) {
+		w.join();
+	}
+	for (int t = 0; t < threads; ++t) {
+		CHECK(owned_failures[t] == 0);
+	}
 	std::printf("zone threads OK\n");
 	return 0;
 }
