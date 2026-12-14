@@ -4,8 +4,8 @@
 // - unserialize into a caller's zone with room: 2 allocations (the value's body and the parser's stack of open
 //   containers, msgpack-c's) for 10 nodes and for 10,000;
 //   a value over a root already decoded: 1, its body; making and reading it takes nothing from the zone (O2).
-// - a view's first write: the zone it copies into, and the copy's bookkeeping; its second write is an owned
-//   value's (O6).
+// - a view's first write: the zone it copies into, the copy's bookkeeping and its hold on the shared zone; its
+//   second write is an owned value's (O6).
 // - unserialize with the default zone: what it allocates is freed with the value, two values share nothing, and
 //   freeing one leaves the other intact (O4).
 // It replaces global operator new and counts ::malloc, ::realloc and ::free of msgpack::zone, so it is not built
@@ -144,7 +144,7 @@ int main() {
 		std::printf("a view's first write (%zu bytes): %zu allocations; the same write on an owned value: %zu; the view's second: %zu\n",
 			small.size(), first_write, owned_write, second_write);
 		CHECK(second_write == owned_write);
-		CHECK(first_write <= owned_write + 6);
+		CHECK(first_write <= owned_write + 7);   // + the zone, its chunk, the walk's vectors, the hold's finalizer
 	}
 
 	// unserialize into a caller's zone: the body and the parser's stack, whatever the size.

@@ -104,7 +104,7 @@ limit, so one of about 100,000 levels overflows the stack at that copy (10,000 i
 | --- | --- |
 | `unserialize` with the default zone (0.5 KB record) | 4 (body, zone, first chunk, unpack's stack), was 5 before this quest; 7 in the frozen implementation |
 | `MsgPack(zone, root)` over a decoded root | 1 (the body); nothing in the zone |
-| A view's first write (a 1-record document) | the zone and its first chunk, the walk's vectors, then the write's own; `zone_alloc_test` prints it |
+| A view's first write (a 1-record document) | 7: the zone and its first chunk, the walk's vectors, the finalizer array of the hold on the shared zone; then the write's own; `zone_alloc_test` prints it |
 | `unserialize` into a caller's zone with room, any size | 2 (the body, and the `std::vector` msgpack-c's `unpack` keeps its open containers on) |
 | `json_unpacker::unpack`, warm, zone with room, any size | 0 |
 | `MsgPack(rapidjson::Document)` | the body, the zone and its chunks, and the handler's stack (32 values reserved, then doubling) |
