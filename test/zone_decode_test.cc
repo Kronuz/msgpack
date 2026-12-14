@@ -477,6 +477,69 @@ void test_repeated_keys_read_only() {
 	std::printf("O7 OK\n");
 }
 
+// F7: a view holding its zone's last reference writes for the first time. What was read from it before (an
+// argument of the write, a string kept across it) stays valid: the copy's zone keeps the shared one until the
+// value drops. Under AddressSanitizer a freed zone is a heap-use-after-free here.
+void test_sole_holder_first_write() {
+	const std::string text = R"({"orig":"a string longer than any small buffer would hold, 0123456789","name":"key","n":5})";
+	const std::string_view orig = "a string longer than any small buffer would hold, 0123456789";
+	auto sole = [&] {
+		auto zone = std::make_shared<msgpack::zone>();
+		const msgpack::object root = decode(*zone, text);
+		return MsgPack(std::move(zone), root);
+	};
+	{
+		MsgPack view = sole();
+		view["copy"] = view["orig"].str_view();
+		CHECK(view.at("copy").str_view() == orig && view.at("orig").str_view() == orig);
+	}
+	{
+		MsgPack view = sole();
+		view.put(view.at("name").str_view(), 7);
+		CHECK(view.at("key").i64() == 7 && view.at("name").str_view() == "key");
+	}
+	{
+		MsgPack view = sole();
+		const std::string_view kept = view.at("orig").str_view();
+		view["n"] = 6;
+		CHECK(kept == orig);
+		CHECK(view.at("n").i64() == 6);
+	}
+	std::printf("F7 sole holder OK\n");
+}
+
+// F8: children moved out of their parents' indexes (a map's value, an array's item). Their writes are refused;
+// the root's reads (a fold included) and writes go as on an owned value, and the root reads as decoded.
+void test_moved_out_children() {
+	auto zone = std::make_shared<msgpack::zone>();
+	const msgpack::object root = decode(*zone, R"({"m":{"x":1},"a":[{"y":1},2],"r":{"k":1,"k":2},"n":5})");
+	const std::string root_bytes = bytes(root);
+	MsgPack owned = MsgPack::unserialize(root_bytes);
+	MsgPack view(zone, root);
+	MsgPack owned_m = std::move(owned["m"]);
+	MsgPack owned_a0 = std::move(owned["a"][0]);
+	MsgPack m = std::move(view["m"]);
+	MsgPack a0 = std::move(view["a"][0]);
+	CHECK(view.at("r").at("k").i64() == 2 && owned.at("r").at("k").i64() == 2);   // the fold walks the root (O7)
+	CHECK(view.to_string() == owned.to_string());
+	view["n"] = 6;
+	owned["n"] = 6;
+	CHECK(view.to_string() == owned.to_string());
+	CHECK(view.serialize() == owned.serialize());
+	for (MsgPack* child : {&m, &a0}) {
+		bool refused = false;
+		try {
+			(*child)["z"] = 2;
+		} catch (const msgpack::const_error&) {
+			refused = true;
+		}
+		CHECK(refused);
+	}
+	CHECK(m.at("x").i64() == 1 && a0.at("y").i64() == 1);
+	CHECK(bytes(root) == root_bytes);
+	std::printf("F8 moved-out children OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -491,6 +554,8 @@ int main() {
 	test_write_paths();
 	test_held_nodes_follow_the_copy();
 	test_repeated_keys_read_only();
+	test_sole_holder_first_write();
+	test_moved_out_children();
 	std::printf("zone decode OK\n");
 	return 0;
 }

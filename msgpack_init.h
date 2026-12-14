@@ -478,6 +478,22 @@ inline void MsgPack::_reserve_array(size_t rsize) {
 }
 
 
+// The position of a map entry in `map`: its value's, or, for a value moved out of the index (a null body),
+// the key's, found by its bytes.
+inline size_t MsgPack::_entry_pos(const msgpack::object& map, std::string_view key, const MsgPack& val) {
+	if (val._body) {
+		return val._body->_pos;
+	}
+	for (size_t i = 0; i < map.via.map.size; ++i) {
+		const auto& k = map.via.map.ptr[i].key;
+		if (std::string_view(k.via.str.ptr, k.via.str.size) == key) {
+			return i;
+		}
+	}
+	THROW(msgpack::const_error, "A view's node outside its tree");
+}
+
+
 // A view's entries, and its ancestors', in storage of the value's own (O7): the shared tree is not written.
 inline void MsgPack::_own_entries(Body& b) {
 	if (b._own) {
@@ -510,14 +526,20 @@ inline void MsgPack::_own_entries(Body& b) {
 	if (is_map) {
 		b._obj->via.map.ptr = own->kv.get();
 		for (auto& entry : b.map) {
-			const auto at = entry.second.second._body->_pos;
-			entry.second.first._body->_obj = &own->kv[at].key;
-			entry.second.second._body->_obj = &own->kv[at].val;
+			auto& kv = own->kv[_entry_pos(*b._obj, entry.first, entry.second.second)];
+			if (entry.second.first._body) {
+				entry.second.first._body->_obj = &kv.key;
+			}
+			if (entry.second.second._body) {
+				entry.second.second._body->_obj = &kv.val;
+			}
 		}
 	} else {
 		b._obj->via.array.ptr = own->items.get();
 		for (size_t i = 0; i < b.array.size(); ++i) {
-			b.array[i]._body->_obj = &own->items[i];
+			if (b.array[i]._body) {
+				b.array[i]._body->_obj = &own->items[i];
+			}
 		}
 	}
 	b._own = std::move(own);
@@ -543,12 +565,18 @@ inline void MsgPack::_plan_copy(const Body& b, CopyPlan& plan) {
 	if (b.get_type() == Type::MAP) {
 		plan.maps.emplace_back().reserve(b.map.size());
 		for (const auto& entry : b.map) {
-			_plan_copy(*entry.second.first._body, plan);
-			_plan_copy(*entry.second.second._body, plan);
+			(void)_entry_pos(*b._obj, entry.first, entry.second.second);
+			for (const auto* node : {&entry.second.first, &entry.second.second}) {
+				if (node->_body) {   // null: moved out of the index, not repointed
+					_plan_copy(*node->_body, plan);
+				}
+			}
 		}
 	} else if (b.get_type() == Type::ARRAY) {
 		for (const auto& item : b.array) {
-			_plan_copy(*item._body, plan);
+			if (item._body) {
+				_plan_copy(*item._body, plan);
+			}
 		}
 	}
 }
@@ -569,15 +597,21 @@ inline void MsgPack::_commit_copy(Body& b, msgpack::object* obj, CopyPlan& plan)
 			nodes.push_back(b.map.extract(b.map.begin()));
 		}
 		for (auto& node : nodes) {
-			auto& kv = obj->via.map.ptr[node.mapped().second._body->_pos];
+			auto& kv = obj->via.map.ptr[_entry_pos(*obj, node.key(), node.mapped().second)];   // found by _plan_copy
 			node.key() = std::string_view(kv.key.via.str.ptr, kv.key.via.str.size);
-			_commit_copy(*node.mapped().first._body, &kv.key, plan);
-			_commit_copy(*node.mapped().second._body, &kv.val, plan);
+			if (node.mapped().first._body) {
+				_commit_copy(*node.mapped().first._body, &kv.key, plan);
+			}
+			if (node.mapped().second._body) {   // null: moved out of the index, not repointed
+				_commit_copy(*node.mapped().second._body, &kv.val, plan);
+			}
 			b.map.insert(std::move(node));
 		}
 	} else if (b.get_type() == Type::ARRAY) {
 		for (size_t i = 0; i < b.array.size(); ++i) {
-			_commit_copy(*b.array[i]._body, &obj->via.array.ptr[i], plan);
+			if (b.array[i]._body) {
+				_commit_copy(*b.array[i]._body, &obj->via.array.ptr[i], plan);
+			}
 		}
 	}
 }
@@ -598,7 +632,8 @@ inline void MsgPack::_writable() {
 	plan.zone = std::make_shared<msgpack::zone>();
 	plan.root = msgpack::object(*root->_obj, *plan.zone);   // the value's tree, its own entries included
 	_plan_copy(*root, plan);
-	const auto source = root->_zone;   // the shared zone outlives the walk
+	// The copy's zone keeps the shared one until the value drops: what was read from the view stays valid.
+	plan.zone->allocate<std::shared_ptr<msgpack::zone>>(root->_zone);
 	root->_root = plan.root;
 	root->_obj = &root->_root;
 	_commit_copy(*root, &root->_root, plan);

@@ -58,6 +58,7 @@ class MsgPack {
 
 	struct CopyPlan;
 	void _writable();
+	static size_t _entry_pos(const msgpack::object& map, std::string_view key, const MsgPack& val);
 	static void _own_entries(Body& b);
 	static void _plan_copy(const Body& b, CopyPlan& plan);
 	static void _commit_copy(Body& b, msgpack::object* obj, CopyPlan& plan) noexcept;

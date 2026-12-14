@@ -37,6 +37,10 @@ MUTANTS = {
         '\tfor (auto b = _body; b; b = b->_parent.lock()) {\n\t\tb->_view = false;\n\t}\n\treturn;\n\tauto root = _body;'),
     # O7: a view's index folds a repeated key in the shared tree.
     'o7-fold-in-place': ('msgpack_init.h', 'if (_body->_view && !_body->_own) {', 'if (false) {'),
+    # F7: the copy's zone does not keep the shared zone: what was read from a sole-holder view dangles (ASan).
+    'f7-source-dropped': ('msgpack_init.h', '\tplan.zone->allocate<std::shared_ptr<msgpack::zone>>(root->_zone);\n', '\t(void)0;\n'),
+    # F8: the copy's commit walks a child moved out of its parent's index (a null body).
+    'f8-null-walk': ('msgpack_init.h', '\t\t\tif (node.mapped().second._body) {   // null: moved out of the index, not repointed\n', '\t\t\t{\n'),
     # Packing: pack<MsgPack> forwards to operator<< on the same type, which resolves back to itself (msg-2).
     'pack-recurses': ('msgpack_class.h', '\t\t\t\t\treturn o.pack(*v._const_body->_obj);\n', '\t\t\t\t\to << v;\n\t\t\t\t\treturn o;\n'),
 }
