@@ -56,6 +56,13 @@ class MsgPack {
 	void _initializer_map(std::initializer_list<MsgPack> list);
 	void _initializer(std::initializer_list<MsgPack> list);
 
+	struct CopyPlan;
+	void _writable();
+	static void _own_entries(Body& b);
+	static void _plan_copy(const Body& b, CopyPlan& plan);
+	static void _commit_copy(Body& b, msgpack::object* obj, CopyPlan& plan) noexcept;
+	static MsgPack _unserialize(const char* data, std::size_t len, std::size_t& off, std::shared_ptr<msgpack::zone> zone, bool view);
+
 	template <typename T>
 	void _assignment(T&& v);
 
@@ -93,8 +100,9 @@ public:
 	MsgPack(MsgPack&& other) noexcept;
 	MsgPack(std::initializer_list<MsgPack> list);
 
-	// A value over the tree under `root`, which lives in `zone` (or longer): no copy. The value shares the
-	// zone and keeps it alive; its writes allocate there. Use parentheses: braces make an array.
+	// A view over the tree under `root`, which lives in `zone` (or longer): no copy, nothing written to the
+	// zone. The value keeps the zone alive; its first write copies the tree into a zone of its own and the
+	// zone, the other values over it and `root` never see it. Use parentheses: braces make an array.
 	MsgPack(std::shared_ptr<msgpack::zone> zone, const msgpack::object& root);
 
 	template <typename T, typename = std::enable_if_t<not std::is_same<std::decay_t<T>, std::shared_ptr<Body>>::value>>
@@ -417,12 +425,16 @@ public:
 
 	template <typename B=msgpack::sbuffer>
 	std::string serialize() const;
-	// Reads one object into `zone`; the value shares it (see the zone constructor). The default is a zone of
-	// the value's own.
-	static MsgPack unserialize(const char* data, std::size_t len, std::size_t& off, std::shared_ptr<msgpack::zone> zone = std::make_shared<msgpack::zone>());
-	static MsgPack unserialize(const char* data, std::size_t len, std::shared_ptr<msgpack::zone> zone = std::make_shared<msgpack::zone>());
-	static MsgPack unserialize(std::string_view s, std::size_t& off, std::shared_ptr<msgpack::zone> zone = std::make_shared<msgpack::zone>());
-	static MsgPack unserialize(std::string_view s, std::shared_ptr<msgpack::zone> zone = std::make_shared<msgpack::zone>());
+	// Reads one object. Without a zone the value owns one; into a caller's zone the value is a view over it
+	// (see the zone constructor).
+	static MsgPack unserialize(const char* data, std::size_t len, std::size_t& off);
+	static MsgPack unserialize(const char* data, std::size_t len);
+	static MsgPack unserialize(std::string_view s, std::size_t& off);
+	static MsgPack unserialize(std::string_view s);
+	static MsgPack unserialize(const char* data, std::size_t len, std::size_t& off, std::shared_ptr<msgpack::zone> zone);
+	static MsgPack unserialize(const char* data, std::size_t len, std::shared_ptr<msgpack::zone> zone);
+	static MsgPack unserialize(std::string_view s, std::size_t& off, std::shared_ptr<msgpack::zone> zone);
+	static MsgPack unserialize(std::string_view s, std::shared_ptr<msgpack::zone> zone);
 
 	void set_data(const std::shared_ptr<const Data>& new_data) const;
 	const std::shared_ptr<const Data> get_data() const;
@@ -567,31 +579,43 @@ struct MsgPack::Body {
 	bool _initialized;
 	bool _const;
 
-	// Every body is a node of a tree in a zone it shares: a root keeps its object in the zone too, so the
-	// zone alone keeps the tree alive.
-	const std::shared_ptr<msgpack::zone> _zone;
+	// Every body is a node of a tree in a zone it shares (docs/mechanisms/zone-decode.md). A view's tree is
+	// read-only: its first write copies the tree into a zone of its own (O6).
+	std::shared_ptr<msgpack::zone> _zone;
+	msgpack::object _root;   // a root's header, never in the zone (O2); unused by a child
 	std::weak_ptr<Body> _parent;
 	bool _is_key;
 	size_t _pos;
 	MsgPack _key;
 	msgpack::object* _obj;
 	size_t _capacity;
+	bool _view;
 
-	// A root over `root`'s tree: the object's header is copied into the zone, the tree under it is shared.
-	Body(std::shared_ptr<msgpack::zone> zone, const msgpack::object& root)
+	// A view's entries in storage of its own: a map whose index met a repeated key folds here, and so its
+	// ancestors hold their entries here too, so the value's tree differs from the shared one (O7).
+	struct Own {
+		std::unique_ptr<msgpack::object_kv[]> kv;
+		std::unique_ptr<msgpack::object[]> items;
+	};
+	std::unique_ptr<Own> _own;
+
+	// A root over `root`'s tree in `zone`: a view, or owned when the zone is the value's alone.
+	Body(std::shared_ptr<msgpack::zone> zone, const msgpack::object& root, bool view)
 		: _flags(0),
 		  _lock(false),
 		  _initialized(false),
 		  _const(false),
 		  _zone(std::move(zone)),
+		  _root(root),
 		  _parent(std::shared_ptr<Body>()),
 		  _is_key(false),
 		  _pos(-1),
 		  _key(std::shared_ptr<Body>()),
-		  _obj(new (_zone->allocate_align(sizeof(msgpack::object), alignof(msgpack::object))) msgpack::object(root)),
-		  _capacity(size()) { }
+		  _obj(&_root),
+		  _capacity(size()),
+		  _view(view) { }
 
-	// A node of the parent's tree.
+	// A node of the parent's tree, of the parent's kind.
 	Body(const std::shared_ptr<msgpack::zone>& zone,
 		 const std::shared_ptr<Body>& parent,
 		 bool is_key,
@@ -608,7 +632,8 @@ struct MsgPack::Body {
 			_pos(pos),
 			_key(key),
 			_obj(obj),
-			_capacity(size()) { }
+			_capacity(size()),
+			_view(parent && parent->_view) { }
 
 	// A root over a deep copy of `v` in a zone of its own.
 	template <typename T>
@@ -618,12 +643,14 @@ struct MsgPack::Body {
 		  _initialized(false),
 		  _const(false),
 		  _zone(std::make_shared<msgpack::zone>()),
+		  _root(std::forward<T>(v), *_zone),
 		  _parent(std::shared_ptr<Body>()),
 		  _is_key(false),
 		  _pos(-1),
 		  _key(std::shared_ptr<Body>()),
-		  _obj(new (_zone->allocate_align(sizeof(msgpack::object), alignof(msgpack::object))) msgpack::object(std::forward<T>(v), *_zone)),
-		  _capacity(size()) { }
+		  _obj(&_root),
+		  _capacity(size()),
+		  _view(false) { }
 
 	MsgPack& at(size_t pos) {
 		return array.at(pos);

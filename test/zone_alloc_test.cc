@@ -3,7 +3,9 @@
 // - json_unpacker, warm, into a zone with room: 0 allocations for 10 nodes and for 10,000 (O5).
 // - unserialize into a caller's zone with room: 2 allocations (the value's body and the parser's stack of open
 //   containers, msgpack-c's) for 10 nodes and for 10,000;
-//   a value over a root already decoded: 1 (O2's count: the root's header is the zone's, not an allocation).
+//   a value over a root already decoded: 1, its body; making and reading it takes nothing from the zone (O2).
+// - a view's first write: the zone it copies into, and the copy's bookkeeping; its second write is an owned
+//   value's (O6).
 // - unserialize with the default zone: what it allocates is freed with the value, two values share nothing (O4).
 // It replaces global operator new and counts ::malloc, ::realloc and ::free of msgpack::zone, so it is not built
 // under the address, thread or memory sanitizers.
@@ -117,6 +119,31 @@ int main() {
 		const std::size_t view_count = count([&] { MsgPack view(shared, root); });
 		std::printf("value over a decoded root: %zu allocations\n", view_count);
 		CHECK(view_count == 1);
+
+		// O2: making a view and reading it writes nothing into the zone: it hands out the next byte it would have.
+		char* const before = static_cast<char*>(shared->allocate_no_align(1));
+		{
+			const MsgPack view(shared, root);
+			CHECK(view.at("record7").at("tags").size() == 2);
+			(void)view.to_string();
+			(void)view.hash();
+		}
+		char* const after = static_cast<char*>(shared->allocate_no_align(1));
+		CHECK(after == before + 1);
+
+		// O6's cost: a view's first write copies its tree into a zone of its own; a second write does not.
+		CHECK(unpacker.unpack(*shared, small, root));
+		MsgPack view(shared, root);
+		MsgPack twin = MsgPack::unserialize(view.serialize());
+		(void)view.at("record0").at("name");
+		(void)twin.at("record0").at("name");
+		const std::size_t first_write = count([&] { view["record0"]["n"] = 1; });
+		const std::size_t owned_write = count([&] { twin["record0"]["n"] = 1; });
+		const std::size_t second_write = count([&] { view["record0"]["n"] = 2; });
+		std::printf("a view's first write (%zu bytes): %zu allocations; the same write on an owned value: %zu; the view's second: %zu\n",
+			small.size(), first_write, owned_write, second_write);
+		CHECK(second_write == owned_write);
+		CHECK(first_write <= owned_write + 6);
 	}
 
 	// unserialize into a caller's zone: the body and the parser's stack, whatever the size.

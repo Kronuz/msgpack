@@ -100,6 +100,7 @@ inline void MsgPack::_initializer_map(std::initializer_list<MsgPack> list) {
 
 
 inline void MsgPack::_initializer(std::initializer_list<MsgPack> list) {
+	_writable();
 	auto isMap = true;
 	for (const auto& val : list) {
 		if (!val.is_array() || val.size() != 2 || !val.at(0).is_string()) {
@@ -121,6 +122,7 @@ inline void MsgPack::_assignment(T&& v) {
 		assert(!_body->_lock);
 		THROW(msgpack::const_error, "Locked object");
 	}
+	_writable();
 	msgpack::object obj(std::forward<T>(v), *_body->_zone);
 	if (_body->_is_key) {
 		// Rename key, if the assignment is acting on a map key...
@@ -177,7 +179,7 @@ inline MsgPack::MsgPack(MsgPack&& other) noexcept
 
 
 inline MsgPack::MsgPack(std::shared_ptr<msgpack::zone> zone, const msgpack::object& root)
-	: _body(std::make_shared<Body>(std::move(zone), root)),
+	: _body(std::make_shared<Body>(std::move(zone), root, true)),
 	  _const_body(_body.get())
 {
 }

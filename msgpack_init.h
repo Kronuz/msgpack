@@ -59,6 +59,15 @@ inline MsgPack* MsgPack::_init_map(size_t pos) {
 			} else {
 				// A repeated key: the last value wins, in the position of the first. The entry
 				// moves into the value of the first one, and the entries after it move up by one.
+				// A view folds in entries of its own, so the shared tree stays as decoded (O7).
+				if (_body->_view && !_body->_own) {
+					const auto old = _body->_obj->via.map.ptr;
+					_own_entries(*_body);
+					const auto kv = _body->_own->kv.get();
+					first = kv + (first - old);
+					p = kv + (p - old);
+					pend = kv + (pend - old);
+				}
 				auto& value_body = *pit->second.second._body;
 				value_body._initialized = false;
 				value_body.map.clear();
@@ -180,6 +189,9 @@ inline void MsgPack::_initialize() {
 
 
 inline void MsgPack::_deinitialize() {
+	if (_body->_view) {
+		THROW(msgpack::const_error, "A view's write before its copy");
+	}
 	if (_body->_lock) {
 		assert(!_body->_lock);
 		THROW(msgpack::const_error, "Locked object");
@@ -200,35 +212,53 @@ inline void MsgPack::_deinitialize() {
 
 
 inline void MsgPack::_init_nil() {
+	if (_body->_view) {
+		THROW(msgpack::const_error, "A view's write before its copy");
+	}
 	_body->_obj->type = msgpack::type::NIL;
 }
 
 
 inline void MsgPack::_init_negative_integer() {
+	if (_body->_view) {
+		THROW(msgpack::const_error, "A view's write before its copy");
+	}
 	_body->_obj->type = msgpack::type::NEGATIVE_INTEGER;
 	_body->_obj->via.i64 = 0;
 }
 
 
 inline void MsgPack::_init_positive_integer() {
+	if (_body->_view) {
+		THROW(msgpack::const_error, "A view's write before its copy");
+	}
 	_body->_obj->type = msgpack::type::POSITIVE_INTEGER;
 	_body->_obj->via.u64 = 0;
 }
 
 
 inline void MsgPack::_init_float() {
+	if (_body->_view) {
+		THROW(msgpack::const_error, "A view's write before its copy");
+	}
 	_body->_obj->type = msgpack::type::FLOAT;
 	_body->_obj->via.f64 = 0;
 }
 
 
 inline void MsgPack::_init_boolean() {
+	if (_body->_view) {
+		THROW(msgpack::const_error, "A view's write before its copy");
+	}
 	_body->_obj->type = msgpack::type::NEGATIVE_INTEGER;
 	_body->_obj->via.i64 = 0;
 }
 
 
 inline void MsgPack::_init_str() {
+	if (_body->_view) {
+		THROW(msgpack::const_error, "A view's write before its copy");
+	}
 	_body->_obj->type = msgpack::type::STR;
 	_body->_obj->via.str.ptr = nullptr;
 	_body->_obj->via.str.size = 0;
@@ -236,6 +266,9 @@ inline void MsgPack::_init_str() {
 
 
 inline void MsgPack::_init_bin() {
+	if (_body->_view) {
+		THROW(msgpack::const_error, "A view's write before its copy");
+	}
 	_body->_obj->type = msgpack::type::BIN;
 	_body->_obj->via.bin.ptr = nullptr;
 	_body->_obj->via.bin.size = 0;
@@ -243,6 +276,9 @@ inline void MsgPack::_init_bin() {
 
 
 inline void MsgPack::_init_array() {
+	if (_body->_view) {
+		THROW(msgpack::const_error, "A view's write before its copy");
+	}
 	_body->_obj->type = msgpack::type::ARRAY;
 	_body->_obj->via.array.ptr = nullptr;
 	_body->_obj->via.array.size = 0;
@@ -250,6 +286,9 @@ inline void MsgPack::_init_array() {
 
 
 inline void MsgPack::_init_map() {
+	if (_body->_view) {
+		THROW(msgpack::const_error, "A view's write before its copy");
+	}
 	_body->_obj->type = msgpack::type::MAP;
 	_body->_obj->via.map.ptr = nullptr;
 	_body->_obj->via.map.size = 0;
@@ -257,6 +296,9 @@ inline void MsgPack::_init_map() {
 
 
 inline void MsgPack::_init_undefined() {
+	if (_body->_view) {
+		THROW(msgpack::const_error, "A view's write before its copy");
+	}
 	_body->_obj->type = msgpack::type::EXT;
 	_body->_obj->via.ext.ptr = ::undefined;
 	_body->_obj->via.ext.size = 1;
@@ -357,6 +399,9 @@ inline void MsgPack::_init_type(std::string_view) {
 
 
 inline void MsgPack::_reserve_str(size_t rsize) {
+	if (_body->_view) {
+		THROW(msgpack::const_error, "A view's write before its copy");
+	}
 	if (_body->_lock) {
 		assert(!_body->_lock);
 		THROW(msgpack::const_error, "Locked object");
@@ -378,6 +423,9 @@ inline void MsgPack::_reserve_str(size_t rsize) {
 
 
 inline void MsgPack::_reserve_map(size_t rsize) {
+	if (_body->_view) {
+		THROW(msgpack::const_error, "A view's write before its copy");
+	}
 	if (_body->_lock) {
 		assert(!_body->_lock);
 		THROW(msgpack::const_error, "Locked object");
@@ -403,6 +451,9 @@ inline void MsgPack::_reserve_map(size_t rsize) {
 
 
 inline void MsgPack::_reserve_array(size_t rsize) {
+	if (_body->_view) {
+		THROW(msgpack::const_error, "A view's write before its copy");
+	}
 	if (_body->_lock) {
 		assert(!_body->_lock);
 		THROW(msgpack::const_error, "Locked object");
@@ -423,5 +474,135 @@ inline void MsgPack::_reserve_array(size_t rsize) {
 			_update_array(0, false);   // the children point into the new buffer before anything can fail
 			_init_array(_body->array.size());
 		}
+	}
+}
+
+
+// A view's entries, and its ancestors', in storage of the value's own (O7): the shared tree is not written.
+inline void MsgPack::_own_entries(Body& b) {
+	if (b._own) {
+		return;
+	}
+	auto own = std::make_unique<Body::Own>();
+	const bool is_map = b.get_type() == Type::MAP;
+	if (is_map) {
+		const auto n = b._obj->via.map.size;
+		own->kv.reset(new msgpack::object_kv[n]);
+		std::copy(b._obj->via.map.ptr, b._obj->via.map.ptr + n, own->kv.get());
+	} else {
+		const auto n = b._obj->via.array.size;
+		own->items.reset(new msgpack::object[n]);
+		std::copy(b._obj->via.array.ptr, b._obj->via.array.ptr + n, own->items.get());
+	}
+	if (b._pos != static_cast<size_t>(-1)) {
+		// A node's header is an entry of its parent: the parent's entries become its own first, which
+		// moves this body's header there.
+		auto parent = b._parent.lock();
+		if (!parent) {
+			THROW(msgpack::const_error, "A view's node outside its tree");
+		}
+		_own_entries(*parent);
+		const auto slot = parent->get_type() == Type::MAP ? &parent->_own->kv[b._pos].val : &parent->_own->items[b._pos];
+		if (b._obj != slot) {
+			THROW(msgpack::const_error, "A view's node outside its tree");
+		}
+	}
+	if (is_map) {
+		b._obj->via.map.ptr = own->kv.get();
+		for (auto& entry : b.map) {
+			const auto at = entry.second.second._body->_pos;
+			entry.second.first._body->_obj = &own->kv[at].key;
+			entry.second.second._body->_obj = &own->kv[at].val;
+		}
+	} else {
+		b._obj->via.array.ptr = own->items.get();
+		for (size_t i = 0; i < b.array.size(); ++i) {
+			b.array[i]._body->_obj = &own->items[i];
+		}
+	}
+	b._own = std::move(own);
+}
+
+
+// Copy on write (O6): a view's first write copies its tree into a zone of its own, and the bodies of this
+// value (the root, and every node and sub-value taken from it, as its indexes hold them) move to the copy;
+// other values over the root and the root itself still read the tree as decoded. Every allocation is made
+// first, so a failure leaves the view as it was.
+struct MsgPack::CopyPlan {
+	std::shared_ptr<msgpack::zone> zone;
+	msgpack::object root;
+	std::vector<std::vector<std::unordered_map<std::string_view, std::pair<MsgPack, MsgPack>>::node_type>> maps;
+	size_t next_map = 0;
+};
+
+
+inline void MsgPack::_plan_copy(const Body& b, CopyPlan& plan) {
+	if (!b._initialized) {
+		return;
+	}
+	if (b.get_type() == Type::MAP) {
+		plan.maps.emplace_back().reserve(b.map.size());
+		for (const auto& entry : b.map) {
+			_plan_copy(*entry.second.first._body, plan);
+			_plan_copy(*entry.second.second._body, plan);
+		}
+	} else if (b.get_type() == Type::ARRAY) {
+		for (const auto& item : b.array) {
+			_plan_copy(*item._body, plan);
+		}
+	}
+}
+
+
+inline void MsgPack::_commit_copy(Body& b, msgpack::object* obj, CopyPlan& plan) noexcept {
+	b._own.reset();
+	b._obj = obj;
+	b._zone = plan.zone;
+	b._view = false;
+	b._capacity = b.size();
+	if (!b._initialized) {
+		return;
+	}
+	if (b.get_type() == Type::MAP) {
+		auto& nodes = plan.maps[plan.next_map++];
+		while (!b.map.empty()) {
+			nodes.push_back(b.map.extract(b.map.begin()));
+		}
+		for (auto& node : nodes) {
+			auto& kv = obj->via.map.ptr[node.mapped().second._body->_pos];
+			node.key() = std::string_view(kv.key.via.str.ptr, kv.key.via.str.size);
+			_commit_copy(*node.mapped().first._body, &kv.key, plan);
+			_commit_copy(*node.mapped().second._body, &kv.val, plan);
+			b.map.insert(std::move(node));
+		}
+	} else if (b.get_type() == Type::ARRAY) {
+		for (size_t i = 0; i < b.array.size(); ++i) {
+			_commit_copy(*b.array[i]._body, &obj->via.array.ptr[i], plan);
+		}
+	}
+}
+
+
+inline void MsgPack::_writable() {
+	if (!_body->_view) {
+		return;
+	}
+	auto root = _body;
+	while (auto parent = root->_parent.lock()) {
+		root = std::move(parent);
+	}
+	if (root->_pos != static_cast<size_t>(-1)) {
+		THROW(msgpack::const_error, "A view's node outside its tree");
+	}
+	CopyPlan plan;
+	plan.zone = std::make_shared<msgpack::zone>();
+	plan.root = msgpack::object(*root->_obj, *plan.zone);   // the value's tree, its own entries included
+	_plan_copy(*root, plan);
+	const auto source = root->_zone;   // the shared zone outlives the walk
+	root->_root = plan.root;
+	root->_obj = &root->_root;
+	_commit_copy(*root, &root->_root, plan);
+	if (_body->_view) {
+		THROW(msgpack::const_error, "A view's node outside its tree");
 	}
 }

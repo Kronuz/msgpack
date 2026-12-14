@@ -74,6 +74,7 @@ inline MsgPack& MsgPack::operator+=(T&& o) {
 		assert(!_body->_lock);
 		THROW(msgpack::const_error, "Locked object");
 	}
+	_writable();
 	if (_body->get_type() == Type::UNDEFINED) {
 		_init_type(o);
 	}
@@ -107,6 +108,7 @@ inline MsgPack& MsgPack::operator+=(std::string_view o) {
 		assert(!_body->_lock);
 		THROW(msgpack::const_error, "Locked object");
 	}
+	_writable();
 	if (_body->get_type() == Type::UNDEFINED) {
 		_init_type(o);
 	}
@@ -148,6 +150,7 @@ inline MsgPack& MsgPack::operator-=(T&& o) {
 		assert(!_body->_lock);
 		THROW(msgpack::const_error, "Locked object");
 	}
+	_writable();
 	if (_body->get_type() == Type::UNDEFINED) {
 		_init_type(o);
 	}
@@ -201,6 +204,7 @@ inline MsgPack& MsgPack::operator*=(T&& o) {
 		assert(!_body->_lock);
 		THROW(msgpack::const_error, "Locked object");
 	}
+	_writable();
 	if (_body->get_type() == Type::UNDEFINED) {
 		_init_type(o);
 	}
@@ -254,6 +258,7 @@ inline MsgPack& MsgPack::operator/=(T&& o) {
 		assert(!_body->_lock);
 		THROW(msgpack::const_error, "Locked object");
 	}
+	_writable();
 	if (_body->get_type() == Type::UNDEFINED) {
 		_init_type(o);
 	}

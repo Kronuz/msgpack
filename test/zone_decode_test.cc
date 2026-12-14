@@ -6,8 +6,10 @@
 // text the DOM refuses is refused with the same code at the same offset. Depth: a container past the limit stops
 // the parse, and a deep text does not reach the reader's recursion. Ownership: rules O1 to O3 (the zone lives as
 // long as a value over it, the root's header is the zone's, a copy owns a zone of its own), which hold under
-// AddressSanitizer too; O4 and O5 count allocations and are in zone_alloc_test.cc. Packing: a value packs the
-// bytes serialize() gives.
+// AddressSanitizer too; O4 and O5 count allocations and are in zone_alloc_test.cc. Views: O6 (the first
+// write copies; two views over one root, every write path, held nodes) and O7 (repeated keys fold outside the
+// shared tree); O2's no-write is in zone_alloc_test.cc and zone_threads_test.cc. Packing: a value packs the bytes
+// serialize() gives.
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -214,7 +216,7 @@ void test_value_keeps_its_zone() {
 	std::printf("O1 OK\n");
 }
 
-// O2: the root's header is copied into the zone: the caller's object can go at once.
+// O2: the root's header is the value's: the caller's object can go at once.
 void test_root_header_is_the_zones() {
 	auto zone = std::make_shared<msgpack::zone>();
 	msgpack_wrapper::json_unpacker unpacker;
@@ -318,6 +320,163 @@ void test_pack_writes_serialize() {
 	std::printf("pack OK\n");
 }
 
+std::string bytes(const msgpack::object& o) {
+	msgpack::sbuffer buffer;
+	msgpack::pack(buffer, o);
+	return std::string(buffer.data(), buffer.size());
+}
+
+msgpack::object decode(msgpack::zone& zone, std::string_view text) {
+	static msgpack_wrapper::json_unpacker unpacker;
+	msgpack::object root;
+	CHECK(unpacker.unpack(zone, text, root));
+	return root;
+}
+
+// O6, the review's sequence (F1): two views over one root; b grows a nested node, a replaces it with a smaller
+// one, b grows it again. Each reads its own edits; the root, a third view that only reads, and the next
+// document of the batch read as decoded, byte for byte.
+void test_two_views_one_root() {
+	auto zone = std::make_shared<msgpack::zone>();
+	const msgpack::object root = decode(*zone, R"({"m":{"x":1}})");
+	const std::string root_bytes = bytes(root);
+	MsgPack a(zone, root);
+	MsgPack b(zone, root);
+	const MsgPack reader(zone, root);
+	CHECK(reader.at("m").at("x").i64() == 1);   // its index is built before the writes
+	b["m"]["y"] = 2;
+	MsgPack small = MsgPack::MAP();
+	small["z"] = 3;
+	a["m"] = small;
+	const msgpack::object other = decode(*zone, R"({"victim":"0123456789abcdefghijklmnopqrstuvwxyz"})");
+	const std::string other_bytes = bytes(other);
+	b["m"]["w"] = 9;
+	b["m"]["v"] = 10;
+	b["m"]["u"] = 11;
+	CHECK(a.to_string() == R"({"m":{"z":3}})");
+	CHECK(b.to_string() == R"({"m":{"x":1,"y":2,"w":9,"v":10,"u":11}})");
+	CHECK(bytes(root) == root_bytes);
+	CHECK(bytes(other) == other_bytes);
+	CHECK(reader.serialize() == root_bytes);
+	CHECK(reader.at("m").size() == 1 && reader.at("m").at("x").i64() == 1);
+	CHECK(MsgPack(zone, root).serialize() == root_bytes);
+	std::printf("O6 two views OK\n");
+}
+
+// O6 on every write path: through a view over a kept root, each write gives what it gives on an owned twin,
+// and the root, another view over it and the next document read as decoded.
+void test_write_paths() {
+	using Write = void (*)(MsgPack&);
+	const std::vector<std::pair<const char*, Write>> writes = {
+		{"assign a member", [](MsgPack& m) { m["n"] = 7; }},
+		{"assign a nested member", [](MsgPack& m) { m["m"]["x"] = 2; }},
+		{"assign the value", [](MsgPack& m) { m = MsgPack({{"q", 1}}); }},
+		{"assign a list", [](MsgPack& m) { m["a"] = {4, 5, 6, 7}; }},
+		{"assign a new key", [](MsgPack& m) { m["new"] = "added"; }},
+		{"rename a key", [](MsgPack& m) {
+			for (auto& key : m) {
+				if (key.str() == "n") {
+					key = "renamed";
+					break;
+				}
+			}
+		}},
+		{"put", [](MsgPack& m) { m.put("p", 1); }},
+		{"add at a position", [](MsgPack& m) { m["a"].add(size_t(0), 0); }},
+		{"push_back", [](MsgPack& m) { m["a"].push_back(4); }},
+		{"push_back on a nested array", [](MsgPack& m) { m["m"]["c"].push_back("e"); }},
+		{"emplace", [](MsgPack& m) { m.emplace("e", 1); }},
+		{"insert a key", [](MsgPack& m) { m.insert("i"); }},
+		{"replace", [](MsgPack& m) { m.replace("n", 8); }},
+		{"erase a key", [](MsgPack& m) { m.erase("n"); }},
+		{"erase a position", [](MsgPack& m) { m["a"].erase(size_t(0)); }},
+		{"erase at an iterator", [](MsgPack& m) { m["a"].erase(m["a"].begin()); }},
+		{"clear", [](MsgPack& m) { m["m"].clear(); }},
+		{"update", [](MsgPack& m) { m.update(MsgPack({{"m", {{"x", 9}, {"y", 10}}}, {"n", 6}})); }},
+		{"+=", [](MsgPack& m) { m["n"] += 1; }},
+		{"-=", [](MsgPack& m) { m["n"] -= 1; }},
+		{"*=", [](MsgPack& m) { m["f"] *= 2.0; }},
+		{"/=", [](MsgPack& m) { m["f"] /= 2.0; }},
+		{"+= a string", [](MsgPack& m) { m["t"] += std::string_view("more"); }},
+		{"append", [](MsgPack& m) { m["t"].append(std::string_view("x")); }},
+		{"reserve", [](MsgPack& m) { m["a"].reserve(100); }},
+	};
+	const char* text = R"({"m":{"x":1,"s":"a string longer than any small buffer holds","c":[1]},"a":[1,2,3],"n":5,"f":1.5,"t":"text"})";
+	for (const auto& [name, write] : writes) {
+		auto zone = std::make_shared<msgpack::zone>();
+		const msgpack::object root = decode(*zone, text);
+		const std::string root_bytes = bytes(root);
+		MsgPack view(zone, root);
+		const MsgPack other(zone, root);
+		CHECK(other.at("m").at("x").i64() == 1);
+		MsgPack twin = MsgPack::unserialize(view.serialize());
+		const msgpack::object next = decode(*zone, R"({"next":[1,2,3],"s":"another string past a small buffer"})");
+		const std::string next_bytes = bytes(next);
+		write(view);
+		write(twin);
+		if (view.to_string() != twin.to_string() || view.serialize() != twin.serialize() || bytes(root) != root_bytes ||
+			other.serialize() != root_bytes || bytes(next) != next_bytes) {
+			std::fprintf(stderr, "%s:%d: write path '%s': view %s, owned %s, root %s\n", __FILE__, __LINE__, name,
+				view.to_string().c_str(), twin.to_string().c_str(), MsgPack(zone, root).to_string().c_str());
+			std::exit(1);
+		}
+		view["after"] = 1;   // the value is owned now: a second write edits its own tree
+		CHECK(view.at("after").i64() == 1 && bytes(root) == root_bytes);
+	}
+	std::printf("O6 write paths OK (%zu)\n", writes.size());
+}
+
+// O6: nodes taken from a view before its first write follow the copy, whichever node writes first.
+void test_held_nodes_follow_the_copy() {
+	auto zone = std::make_shared<msgpack::zone>();
+	const msgpack::object root = decode(*zone, R"({"m":{"x":1,"c":[1,2]},"n":5})");
+	const std::string root_bytes = bytes(root);
+	{
+		MsgPack view(zone, root);
+		MsgPack& m = view["m"];
+		MsgPack& c = m["c"];
+		view["n"] = 6;   // the root writes first
+		m["x"] = 2;
+		c.push_back(3);
+		CHECK(view.to_string() == R"({"m":{"x":2,"c":[1,2,3]},"n":6})");
+	}
+	{
+		MsgPack view(zone, root);
+		MsgPack& c = view["m"]["c"];
+		c.push_back(3);   // a nested node writes first
+		view["n"] = 6;
+		CHECK(view.to_string() == R"({"m":{"x":1,"c":[1,2,3]},"n":6})");
+	}
+	CHECK(bytes(root) == root_bytes);
+	std::printf("O6 held nodes OK\n");
+}
+
+// O7: reading a view over repeated keys folds them (the last value wins, in the position of the first) in the
+// value's own entries: the root and another view read the tree as decoded, and the value reads as an owned
+// value does, before its first write and after it.
+void test_repeated_keys_read_only() {
+	auto zone = std::make_shared<msgpack::zone>();
+	const msgpack::object root = decode(*zone, R"({"a":1,"b":{"k":1,"k":2,"j":0},"a":3})");
+	const std::string root_bytes = bytes(root);
+	CHECK(root.via.map.size == 3);
+	MsgPack view(zone, root);
+	const MsgPack other(zone, root);
+	MsgPack owned = MsgPack::unserialize(root_bytes);
+	CHECK(view.at("a").i64() == 3 && view.size() == 2);
+	CHECK(view.at("b").at("k").i64() == 2 && view.at("b").size() == 2);
+	CHECK(owned.at("a").i64() == 3 && owned.at("b").at("k").i64() == 2);
+	CHECK(view.to_string() == owned.to_string());
+	CHECK(view.serialize() == owned.serialize());
+	CHECK(view.hash() == owned.hash());
+	CHECK(bytes(root) == root_bytes);
+	CHECK(other.serialize() == root_bytes);
+	view["b"]["j"] = 4;
+	owned["b"]["j"] = 4;
+	CHECK(view.to_string() == owned.to_string());
+	CHECK(bytes(root) == root_bytes);
+	std::printf("O7 OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -328,6 +487,10 @@ int main() {
 	test_copy_owns_its_zone();
 	test_batch();
 	test_pack_writes_serialize();
+	test_two_views_one_root();
+	test_write_paths();
+	test_held_nodes_follow_the_copy();
+	test_repeated_keys_read_only();
 	std::printf("zone decode OK\n");
 	return 0;
 }

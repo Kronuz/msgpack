@@ -10,9 +10,11 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 
 ### Added
 
-- `MsgPack(std::shared_ptr<msgpack::zone> zone, const msgpack::object& root)`: a value over a decoded root,
-  sharing its zone with no copy. `MsgPack::unserialize` takes the zone to read into as a last parameter; the
-  default is a zone of the value's own, as before.
+- `MsgPack(std::shared_ptr<msgpack::zone> zone, const msgpack::object& root)`: a view over a decoded root,
+  sharing its zone with no copy and writing nothing into it. A view is read-only over the shared tree: its
+  first write copies its tree into a zone of its own, so other views over the root, and the root, read the
+  document as decoded. `MsgPack::unserialize(bytes, zone)` reads into a caller's zone and gives a view;
+  `unserialize(bytes)` gives an owned value, as before.
 - `msgpack_wrapper::json_unpacker` (`xchange/rapidjson.hpp`): JSON text into a caller's zone with no DOM, the
   same objects `MsgPack(rapidjson::Document)` gives, the same refusals as `Document::Parse`, and an optional
   depth limit. Reused, it allocates nothing per document but the zone's chunks. See
@@ -22,8 +24,10 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
 
 ### Changed
 
-- A value's root object lives in its zone: one allocation fewer per value (`unserialize` of a 0.5 KB record
-  is 4 allocations, was 5).
+- A value's root header is a member of its body: one allocation fewer per value (`unserialize` of a 0.5 KB
+  record is 4 allocations, was 5).
+- `hash()` of a map with a repeated key hashes the map's index instead of temporary values over its tree:
+  the same hash.
 - `MsgPack(rapidjson::Document)` converts through `GenericValue::Accept` and the handler `json_unpacker`
   uses, so text and DOM give the same objects by one path; it allocates the handler's stack (32 values,
   then doubling) where the recursive copy allocated none, and the root header no longer has one of its own.

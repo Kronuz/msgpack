@@ -132,6 +132,11 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 
 	# The value outlives the input buffer, the other values and the threads it came from.
 	find_package(Threads REQUIRED)
+
+	# Threads that each view their own roots of one zone write nothing shared (a ThreadSanitizer report otherwise).
+	add_executable(msgpack_zone_threads_test test/zone_threads_test.cc)
+	target_link_libraries(msgpack_zone_threads_test PRIVATE msgpack Threads::Threads)
+	add_test(NAME msgpack_zone_threads COMMAND msgpack_zone_threads_test)
 	add_executable(msgpack_lifetime_test test/lifetime_test.cc)
 	target_link_libraries(msgpack_lifetime_test PRIVATE msgpack Threads::Threads)
 	add_test(NAME msgpack_lifetime COMMAND msgpack_lifetime_test)

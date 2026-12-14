@@ -129,6 +129,7 @@ inline std::pair<size_t, MsgPack::iterator> MsgPack::_erase(M&& o) {
 		assert(!_body->_lock);
 		THROW(msgpack::const_error, "Locked object");
 	}
+	_writable();
 	switch (o._body->get_type()) {
 		case Type::STR:
 			return _erase(std::string_view(o._body->_obj->via.str.ptr, o._body->_obj->via.str.size));
@@ -153,6 +154,7 @@ inline std::pair<size_t, MsgPack::iterator> MsgPack::_erase(std::string_view key
 		assert(!_body->_lock);
 		THROW(msgpack::const_error, "Locked object");
 	}
+	_writable();
 	switch (_body->get_type()) {
 		case Type::UNDEFINED:
 			return std::make_pair(0, end());
@@ -193,6 +195,7 @@ inline std::pair<size_t, MsgPack::iterator> MsgPack::_erase(size_t pos) {
 		assert(!_body->_lock);
 		THROW(msgpack::const_error, "Locked object");
 	}
+	_writable();
 	switch (_body->get_type()) {
 		case Type::UNDEFINED:
 			return std::make_pair(0, end());
@@ -242,6 +245,7 @@ inline void MsgPack::_clear() {
 		assert(!_body->_lock);
 		THROW(msgpack::const_error, "Locked object");
 	}
+	_writable();
 	_body->_initialized = false;
 
 	switch (_body->get_type()) {
@@ -282,6 +286,7 @@ inline void MsgPack::_append(std::string_view val) {
 		assert(!_body->_lock);
 		THROW(msgpack::const_error, "Locked object");
 	}
+	_writable();
 	switch (_body->get_type()) {
 		case Type::UNDEFINED:
 			_init_str();
@@ -311,6 +316,7 @@ inline std::pair<MsgPack*, bool> MsgPack::_put(M&& o, T&& val, bool overwrite) {
 		assert(!_body->_lock);
 		THROW(msgpack::const_error, "Locked object");
 	}
+	_writable();
 	switch (o._body->get_type()) {
 		case Type::STR:
 			return _put(std::string_view(o._body->_obj->via.str.ptr, o._body->_obj->via.str.size), std::forward<T>(val), overwrite);
@@ -336,6 +342,7 @@ inline std::pair<MsgPack*, bool> MsgPack::_put(std::string_view key, T&& val, bo
 		assert(!_body->_lock);
 		THROW(msgpack::const_error, "Locked object");
 	}
+	_writable();
 	switch (_body->get_type()) {
 		case Type::UNDEFINED:
 			_init_map();
@@ -393,6 +400,7 @@ inline std::pair<MsgPack*, bool> MsgPack::_put(size_t pos, T&& val, bool overwri
 		assert(!_body->_lock);
 		THROW(msgpack::const_error, "Locked object");
 	}
+	_writable();
 	switch (_body->get_type()) {
 		case Type::UNDEFINED:
 			_init_array();
@@ -449,6 +457,7 @@ inline std::pair<MsgPack*, bool> MsgPack::_emplace(M&& o, T&& val, bool overwrit
 		assert(!_body->_lock);
 		THROW(msgpack::const_error, "Locked object");
 	}
+	_writable();
 	switch (o._body->get_type()) {
 		case Type::STR:
 			return _put(std::string_view(o._body->_obj->via.str.ptr, o._body->_obj->via.str.size), std::forward<T>(val), overwrite);
@@ -474,6 +483,7 @@ inline std::pair<MsgPack*, bool> MsgPack::_insert(size_t pos, T&& val, bool over
 		assert(!_body->_lock);
 		THROW(msgpack::const_error, "Locked object");
 	}
+	_writable();
 	switch (_body->get_type()) {
 		case Type::UNDEFINED:
 			_init_array();
@@ -713,6 +723,7 @@ inline void MsgPack::update(M&& o) {
 	// changes nothing, so a throw leaves the value as it was. Only an allocation that fails in the
 	// second pass can leave the entries before it applied.
 	_update_check(o);
+	_writable();
 	_update_apply(o);
 }
 

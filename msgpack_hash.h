@@ -184,20 +184,14 @@ inline std::size_t MsgPack::hash() const {
 			if (msgpack_wrapper::hash_map(*_body->_obj, tree_hash)) {
 				return tree_hash;
 			}
-			// A key that is not a string, or a repeated key: fill the map, which throws or
-			// merges the repeats in the tree, and hash what is left.
+			// A key that is not a string, or a repeated key: fill the map, which throws or folds the
+			// repeats, and hash its index (an order-free sum, as the tree's).
 			_fill(false, false);
-			size_t pos = 0;
 			std::size_t hash = 0;
-			const auto pend = &_body->_obj->via.map.ptr[_body->_obj->via.map.size];
-			for (auto p = &_body->_obj->via.map.ptr[pos]; p < pend; ++p, ++pos) {
-				if (p->key.type != msgpack::type::STR) {
-					THROW(msgpack::type_error, "MAP keys must be of type STR");
-				}
-				auto val = MsgPack(std::make_shared<Body>(_body->_zone, _body, true, 0, nullptr, &p->val));
-				static const std::hash<std::string_view> hasher;
-				hash ^= hasher(std::string_view(p->key.via.str.ptr, p->key.via.str.size));
-				hash ^= val.hash();
+			static const std::hash<std::string_view> hasher;
+			for (const auto& entry : _body->map) {
+				hash ^= hasher(entry.first);
+				hash ^= entry.second.second.hash();
 			}
 			return hash;
 		}

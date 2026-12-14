@@ -96,6 +96,7 @@ inline MsgPack::operator std::string() const {
 
 
 inline void MsgPack::reserve(size_t n) {
+	_writable();
 	switch (_body->get_type()) {
 		case Type::MAP:
 			return _reserve_map(n);
