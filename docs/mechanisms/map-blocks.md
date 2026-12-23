@@ -26,36 +26,58 @@ Body (the map) --map._first--> Block 0 --next--> Block 1 --next--> ...
 
 ## Ownership
 
+Fix round 1 (findings F1, F2) changes the rows marked *new*; the code at msgpack:8028b62 still has the round-0
+rows (a parent link that can lock to a destroyed body is what made round 0 keep slots, `Body::_lent`).
+
 | Link | Kind | Why |
 |---|---|---|
 | map body to its first block, a block to the next | owning `shared_ptr` | the map owns its index |
-| the entry's key and value handles, a value body's `_key` | an alias with no owner (`use_count() == 0`) | a link inside the block owning the block is a cycle: the block would never be freed |
-| a child's `_parent` | a `weak_ptr` from the parent's owning handle (`_owning`): the parent's own, or an alias of the block it lives in | an alias with no owner gives an expired `weak_ptr`, and path updates (`_own_entries`) and the root lookup (`_writable`) lock it |
-| a handle moved out of a block (`MsgPack(MsgPack&&)`, move into an empty `MsgPack`) | an owning alias of the block (`_owning`) | it keeps the block alive after the map goes |
+| a handle in its own place: the entry's key and value handles, a value body's `_key` | an alias with no owner (`use_count() == 0`) | a link inside the block owning the block is a cycle |
+| *new*: a handle moved out of a block (`MsgPack(MsgPack&&)`, or a move into an empty `MsgPack` outside the source's tree) | a control block of its own whose deleter holds the block and counts the slot's `away` down | the slot learns when the last outside handle goes (F2); one allocation per move out |
+| *new*: a handle moved into an empty place inside the source's own tree (its own place, another entry of its map, a deeper map or array) | an alias with no owner (F1); its own place restores the slot, another place of the same chain counts `away`, a deeper place pins the slot | an owning handle there is a cycle that never frees the block |
+| *new*: a child's `_parent`, for a parent in a block | a `weak_ptr`: for a map's children, an alias of the block the parent lives in; the parent's anchor (`Body::_anchor`, its own control block, made on first need, released with the parent) for an array's elements and for a child moved out of the map | the anchor expires when the parent is destroyed, as a parent's own control block does on main, so no slot is kept for a child |
+| a child's `_parent`, for a parent of its own (a root, an element) | a `weak_ptr` from the parent's own control block | unchanged |
 | a copy (`MsgPack(const MsgPack&)`) | a new body over a deep copy | unchanged: a copy shares nothing |
+
+A child that stays inside the parent's block is reached only through the parent's index or through a moved-out
+handle, so a parent link that locks to its block is safe while the parent's index holds the child. Moving a child
+out converts its slot's two links (key and value) to the parent's anchor first. An array's element moves out
+without a trace (a vector's growth moves elements too), so elements link to the anchor from the start.
 
 ## Lifecycle of a slot
 
-| State \ event | emplace (`_init_map`) | erase | block destroyed |
-|---|---|---|---|
-| FREE (never used, or on the free list) | LIVE: bodies built, number in the table | - | nothing to destroy |
-| LIVE | - | out of the table; FREE (bodies destroyed, on the free list) unless held, then KEPT | bodies destroyed |
-| KEPT | - | - | bodies destroyed |
+Each slot has an `away` count: the handles to its key or value body that are not in their own place (moved out,
+or stored in another entry of the same chain), and a `pinned` bit for a body stored deeper in its own tree. A
+chain is *live* while its first block is: the first block's destructor marks every block of its chain orphaned
+before it destroys anything, and an orphaned block never reclaims and never counts another block's slot.
 
-A slot is held when one of its handles moved out of the block, or its value has a child held outside: a body in
-the value's own blocks with an outside handle (the value's index `held()`), an array element moved out or shared,
-or such a child the value dropped earlier (`Body::_lent`, set by `drop_children` and `drop_elements`, the one place
-a body lets go of its index or elements). Such a child's `_parent` is an alias of this block, which outlives the
-slot, so destroying the value would leave the child a parent link that locks to a destroyed body; KEPT bodies are
-destroyed with the block. A free slot's storage holds the next free slot's number.
+| State \ event | emplace | a handle leaves its place (`away` + 1) | the last outside handle goes (`away` - 1 to 0) | erase | block destroyed |
+|---|---|---|---|---|---|
+| FREE (never used, or on the free list) | LIVE: bodies built, `away` 0, number in the table | - | - | - | nothing to destroy |
+| LIVE | - | LIVE | LIVE | out of the table, its handles that point into other slots released; FREE (bodies destroyed, on the free list) if `away` is 0 and not pinned, else KEPT | bodies destroyed |
+| KEPT | - | KEPT | FREE at once (bodies destroyed, on the free list) if the chain is live and not pinned | - | bodies destroyed |
 
-What each operation sees:
+What each event changes and who watches it:
 
-- `find` probes the newest table; `emplace` takes the free list first, then the next unused slot.
-- `rekey` (a key renamed through its key body) moves the slot to the new key's place in the table; the handles stay.
-- `clear` (`_deinitialize`, `_clear`, a repeated key's fold, `_update_array`) drops the first block: the chain goes,
-  except blocks an outside handle holds, which go with that handle.
-- `_commit_copy` (a view's first write) re-points each entry's key bytes at the copy; the hash is the same.
+| Event | Bumps | Watched by |
+|---|---|---|
+| move out (`MsgPack(MsgPack&&)` from a handle in its place) | the slot's `away` + 1; the slot's key and value links to the parent's anchor | the new control block's deleter |
+| move out of a handle in another place | nothing: its count moves to the new control block | the deleter |
+| the moved-out handle's last copy goes (deleter) | `away` - 1, then reclaim if KEPT and 0; then the block reference drops | - |
+| move into its own place | the control block goes: `away` - 1 | - |
+| move into another place of the chain | the source slot's `away` + 1 (its old handle, if any, is released as above) | the target slot's erase and destructor |
+| move into a deeper place of its own tree | the source slot pinned | the block's destructor |
+| move into a place outside its tree | as a move out | the deleter |
+| a slot holding a handle into another slot is erased or destroyed | that slot's `away` - 1 (skipped when orphaned) | - |
+| the parent body is destroyed | its anchor goes: links to it expire, `lock()` gives null as on main | `_assignment`'s rename, `_own_entries`, `_writable` |
+
+What a lookup answers: `find` and iteration see LIVE slots only; a KEPT or pinned slot is reachable only through
+the handles that keep it. If the allocation of a move out fails (it runs in a `noexcept` move), the handle becomes
+an owning alias of the block as in round 0, and both the slot and its parent's slot are pinned. Handles of one tree
+are used from one thread at a time: `away` is a plain count, as the rest of the index.
+
+What the round removes: `Body::_lent`, `drop_children`'s and `drop_elements`' held checks, `Index::held()` and
+`Slot::held()`: no slot is kept for a child, and `away` is the only reason a slot is kept.
 
 ## Proof
 
@@ -69,7 +91,6 @@ held while their parent entry is erased and its key put again.
 ## Limits
 
 - A handle moved out of a map leaves its place in the index empty, as before: reading that entry again through the
-  map is not supported (most operations dereference it). Moving a handle into that empty place (through the
-  reference `m.at(0)` returns) stores an owning alias inside the block: a cycle that keeps the block.
-- A slot is reused only when nothing outside holds it; KEPT slots cost their bodies until the block goes, one per
-  erased entry that was held.
+  map is not supported (most operations dereference it). Moving a handle back into that place restores the entry.
+- A body stored deeper in its own tree (a value moved into an empty place of its own child map) pins its slot until
+  the block goes; on main such a move leaves the tree inconsistent too.
