@@ -144,6 +144,94 @@ static void test_a_part_outlives_the_value() {
 }
 
 
+// A map's bodies live in one block (docs/mechanisms/map-blocks.md): a key moved out of an iteration keeps the
+// block, and the map's later blocks keep its earlier bodies where they were.
+static void test_a_key_outlives_its_map() {
+	std::string wire = record(6).serialize();
+	std::vector<MsgPack> keys;
+	{
+		MsgPack value = MsgPack::unserialize(wire);
+		for (auto it = value["nested"].begin(); it != value["nested"].end(); ++it) {
+			keys.emplace_back(MsgPack(*it));            // a copy
+		}
+		auto it = value["nested"].begin();
+		keys.emplace_back(std::move(*it));              // the key's handle itself
+	}
+	CHECK(keys.size() == 5);
+	CHECK(keys[4].str() == keys[0].str());
+	for (const auto& key : keys) {
+		CHECK(!key.str().empty());
+	}
+
+	MsgPack grown = MsgPack::MAP();
+	grown.put("k0", 0);
+	MsgPack& first = grown["k0"];
+	for (int i = 1; i < 1000; ++i) {
+		grown.put("k" + std::to_string(i), i);           // chains blocks; the first body stays
+	}
+	CHECK(first.as_i64() == 0);
+	first = 7;
+	CHECK(grown["k0"].as_i64() == 7);
+	CHECK(grown["k999"].as_i64() == 999);
+}
+
+
+// An erased entry whose value has a child held outside the map stays in its block until the block goes, so
+// the child's parent link stays valid; an entry nothing holds gives its place to the next key.
+static void test_an_erased_entry_with_a_held_child() {
+	std::string wire = record(8).serialize();
+	MsgPack deep;
+	MsgPack tag;
+	{
+		MsgPack value = MsgPack::unserialize(wire);
+		MsgPack moved_deep(std::move(value["nested"]["deep"]));
+		deep = moved_deep;   // a copy, to read after the original goes
+		MsgPack moved_tag(std::move(value["tags"].at(2)));
+		CHECK(value.erase("nested") == 1);
+		CHECK(value.erase("tags") == 1);
+		value.put("nested", 1);
+		value.put("tags", "none");
+		CHECK(value["nested"].as_i64() == 1);
+		CHECK(value["tags"].str() == "none");
+		CHECK(value.find("id") != value.end());
+		CHECK(moved_deep["list"].at(2).as_u64() == 3);
+		moved_deep["list"].push_back(4);
+		CHECK(moved_deep["list"].size() == 4);
+		CHECK(moved_tag.str() == "a tag that is longer than the small string buffer holds");
+		tag = std::move(moved_tag);
+	}
+	CHECK(deep["list"].at(0).as_u64() == 1);
+	CHECK(tag.str() == "a tag that is longer than the small string buffer holds");
+}
+
+
+// A key moved out of a nested map is renamed after its map's entry was erased and the key put again: the rename
+// goes to the erased map (kept while the key holds its block), never to the new value in the erased one's place.
+// The second case drops the nested map's index (a replace) before the erase.
+static void test_a_held_key_renamed_after_its_map_is_erased() {
+	for (bool replace_first : {false, true}) {
+		MsgPack value = MsgPack::unserialize(MsgPack({ { "id", 1 }, { "nested", { { "ratio", 1 }, { "ok", true } } } }).serialize());
+		auto it = value["nested"].begin();
+		MsgPack key(std::move(*it));
+		CHECK(key.str() == "ratio");
+		if (replace_first) {
+			value["nested"] = 7;
+			CHECK(value["nested"].as_i64() == 7);
+		}
+		CHECK(value.erase("nested") == 1);
+		value.put("nested", MsgPack({ { "ratio", 5 }, { "ok", false } }));
+		CHECK(value["nested"]["ratio"].as_i64() == 5);
+		key = "renamed";
+		CHECK(key.str() == "renamed");
+		CHECK(value["nested"].size() == 2);
+		CHECK(value["nested"]["ratio"].as_i64() == 5);
+		CHECK(value["nested"].find("renamed") == value["nested"].end());
+		CHECK(value["nested"]["ok"].as_boolean() == false);
+		CHECK(value.serialize() == MsgPack({ { "id", 1 }, { "nested", { { "ratio", 5 }, { "ok", false } } } }).serialize());
+	}
+}
+
+
 // Mutation allocates in the zone the unpacker filled: grow it well past one chunk.
 // (Pushing records onto an array of maps after touching some of them is not exercised: that
 // sequence reads freed memory in the frozen implementation too, see CHANGELOG.md.)
@@ -259,6 +347,9 @@ int main() {
 	test_copies_are_independent();
 	test_moves();
 	test_a_part_outlives_the_value();
+	test_a_key_outlives_its_map();
+	test_an_erased_entry_with_a_held_child();
+	test_a_held_key_renamed_after_its_map_is_erased();
 	test_growth_after_unserialize();
 	test_failed_reads();
 	test_threads();

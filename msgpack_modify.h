@@ -221,7 +221,7 @@ inline std::pair<size_t, MsgPack::iterator> MsgPack::_erase(size_t pos) {
 			std::memmove(p, p + 1, (_body->_obj->via.array.size - pos_ - 1) * sizeof(msgpack::object));
 			--_body->_obj->via.array.size;
 			// Erase from array:
-			_body->array.pop_back();
+			_body->drop_elements(_body->array.size() - 1);
 			_update_array(pos_);
 
 			auto next = _body->array.begin() + pos_;
@@ -251,11 +251,11 @@ inline void MsgPack::_clear() {
 	switch (_body->get_type()) {
 		case Type::MAP:
 			_body->_obj->via.map.size = 0;
-			_body->map.clear();
+			_body->drop_children();
 			break;
 		case Type::ARRAY:
 			_body->_obj->via.array.size = 0;
-			_body->array.clear();
+			_body->drop_children();
 			break;
 		case Type::STR:
 			_body->_obj->via.str.size = 0;

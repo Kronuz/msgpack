@@ -141,11 +141,11 @@ inline void MsgPack::_assignment(T&& v) {
 					if (it != parent_body->map.end()) {
 						auto pit = parent_body->map.find(new_key);
 						if (pit == parent_body->map.end()) {
-							parent_body->map.emplace(new_key, std::move(it->second));
+							parent_body->map.rekey(it, new_key);
 						} else {
 							pit->second = std::move(it->second);
+							parent_body->map.erase(it);
 						}
-						parent_body->map.erase(it);
 						assert(parent_body->_obj->via.map.size == parent_body->map.size());
 					}
 				}
@@ -171,9 +171,10 @@ inline MsgPack::MsgPack(const MsgPack& other)
 }
 
 
+// A handle moved out of a block owns the block (_owning).
 inline MsgPack::MsgPack(MsgPack&& other) noexcept
-	: _body(std::move(other._body)),
-	  _const_body(std::move(other._const_body))
+	: _body(_owning(std::move(other._body))),
+	  _const_body(other._const_body)
 {
 }
 
@@ -249,8 +250,8 @@ inline MsgPack::MsgPack(Type type)
 
 inline MsgPack& MsgPack::operator=(MsgPack&& other) {
 	if (!_body) {
-		_body = std::move(other._body);
-		_const_body = std::move(other._const_body);
+		_body = _owning(std::move(other._body));
+		_const_body = other._const_body;
 	} else {
 		_assignment(std::move(other));
 	}

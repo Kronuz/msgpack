@@ -40,22 +40,22 @@ inline MsgPack* MsgPack::_init_map(size_t pos) {
 			THROW(msgpack::type_error, "MAP keys must be of type STR");
 		}
 	}
-	_body->map.reserve(_body->_capacity);
 	auto pend = &_body->_obj->via.map.ptr[_body->_obj->via.map.size];
 	auto first = &_body->_obj->via.map.ptr[pos];
 	auto p = first;
+	// The index's one allocation, before anything changes: a block for every key from `pos`.
+	_body->map.reserve(static_cast<size_t>(pend - first), _body->_capacity);
+	// The children's parent link: an alias of the block this map lives in, if it lives in one, so it locks
+	// while that block lives and owns nothing the children are in.
+	const auto parent = _owning(_body);
 	try {
 		for (; p < pend; ++p) {
 			assert(p->key.type == msgpack::type::STR);
 			std::string_view str_key(p->key.via.str.ptr, p->key.via.str.size);
-			auto pit = _body->map.find(str_key);
+			const auto hash = Index::hash(str_key);
+			auto pit = _body->map.find(str_key, hash);
 			if (pit == _body->map.end()) {
-				auto last_key = MsgPack(std::make_shared<Body>(_body->_zone, _body, true, 0, nullptr, &p->key));
-				auto last_val = MsgPack(std::make_shared<Body>(_body->_zone, _body, false, pos++, last_key._body, &p->val));
-				pit = _body->map.emplace(
-					std::piecewise_construct,
-					std::forward_as_tuple(std::move(str_key)),
-					std::forward_as_tuple(std::move(last_key), std::move(last_val))).first;
+				pit = _body->map.emplace(str_key, hash, _body->_zone, parent, pos++, p);
 			} else {
 				// A repeated key: the last value wins, in the position of the first. The entry
 				// moves into the value of the first one, and the entries after it move up by one.
@@ -70,8 +70,7 @@ inline MsgPack* MsgPack::_init_map(size_t pos) {
 				}
 				auto& value_body = *pit->second.second._body;
 				value_body._initialized = false;
-				value_body.map.clear();
-				value_body.array.clear();
+				value_body.drop_children();
 				*value_body._obj = p->val;
 				value_body._capacity = value_body.size();
 				--pend;
@@ -86,7 +85,10 @@ inline MsgPack* MsgPack::_init_map(size_t pos) {
 	} catch (...) {
 		// An allocation failed: what this call indexed goes again, so the index is as it was.
 		for (auto q = first; q < p; ++q) {
-			_body->map.erase(std::string_view(q->key.via.str.ptr, q->key.via.str.size));
+			auto it = _body->map.find(std::string_view(q->key.via.str.ptr, q->key.via.str.size));
+			if (it != _body->map.end()) {
+				_body->map.erase(it);
+			}
 		}
 		throw;
 	}
@@ -122,16 +124,17 @@ inline MsgPack* MsgPack::_init_array(size_t pos) {
 	}
 	if (pos < _body->array.size()) {
 		// Destroy the previous objects to update
-		_body->array.resize(pos);
+		_body->drop_elements(pos);
 	}
 
 	MsgPack* ret = nullptr;
 	const size_t start = pos;
+	const auto parent = _owning(_body);   // as for a map's children
 	try {
 		_body->array.reserve(_body->_capacity);
 		const auto pend = &_body->_obj->via.array.ptr[_body->_obj->via.array.size];
 		for (auto p = &_body->_obj->via.array.ptr[pos]; p < pend; ++p, ++pos) {
-			auto last_val = MsgPack(std::make_shared<Body>(_body->_zone, _body, false, pos, nullptr, p));
+			auto last_val = MsgPack(std::make_shared<Body>(_body->_zone, parent, false, pos, nullptr, p));
 			ret = &*_body->array.emplace(_body->array.end(), std::move(last_val));
 		}
 	} catch (...) {
@@ -159,8 +162,7 @@ inline void MsgPack::_update_array(size_t pos, bool other_objects) {
 			// its children when next used. When the array only moved to a larger buffer the elements
 			// are the same objects, and references to their children stay valid.
 			mobj._body->_initialized = false;
-			mobj._body->map.clear();
-			mobj._body->array.clear();
+			mobj._body->drop_children();
 			mobj._body->_capacity = mobj._body->size();
 		}
 		mobj._body->_pos = pos;
@@ -197,17 +199,7 @@ inline void MsgPack::_deinitialize() {
 		THROW(msgpack::const_error, "Locked object");
 	}
 	_body->_initialized = false;
-
-	switch (_body->get_type()) {
-		case Type::MAP:
-			_body->map.clear();
-			break;
-		case Type::ARRAY:
-			_body->array.clear();
-			break;
-		default:
-			break;
-	}
+	_body->drop_children();   // a map's index or an array's elements; a scalar has neither
 }
 
 
@@ -548,13 +540,11 @@ inline void MsgPack::_own_entries(Body& b) {
 
 // Copy on write (O6): a view's first write copies its tree into a zone of its own, and the bodies of this
 // value (the root, and every node and sub-value taken from it, as its indexes hold them) move to the copy;
-// other values over the root and the root itself still read the tree as decoded. Every allocation is made
-// first, so a failure leaves the view as it was.
+// other values over the root and the root itself still read the tree as decoded. Every allocation and every
+// check is made first, so a failure leaves the view as it was.
 struct MsgPack::CopyPlan {
 	std::shared_ptr<msgpack::zone> zone;
 	msgpack::object root;
-	std::vector<std::vector<std::unordered_map<std::string_view, std::pair<MsgPack, MsgPack>>::node_type>> maps;
-	size_t next_map = 0;
 };
 
 
@@ -563,7 +553,6 @@ inline void MsgPack::_plan_copy(const Body& b, CopyPlan& plan) {
 		return;
 	}
 	if (b.get_type() == Type::MAP) {
-		plan.maps.emplace_back().reserve(b.map.size());
 		for (const auto& entry : b.map) {
 			(void)_entry_pos(*b._obj, entry.first, entry.second.second);
 			for (const auto* node : {&entry.second.first, &entry.second.second}) {
@@ -592,20 +581,15 @@ inline void MsgPack::_commit_copy(Body& b, msgpack::object* obj, CopyPlan& plan)
 		return;
 	}
 	if (b.get_type() == Type::MAP) {
-		auto& nodes = plan.maps[plan.next_map++];
-		while (!b.map.empty()) {
-			nodes.push_back(b.map.extract(b.map.begin()));
-		}
-		for (auto& node : nodes) {
-			auto& kv = obj->via.map.ptr[_entry_pos(*obj, node.key(), node.mapped().second)];   // found by _plan_copy
-			node.key() = std::string_view(kv.key.via.str.ptr, kv.key.via.str.size);
-			if (node.mapped().first._body) {
-				_commit_copy(*node.mapped().first._body, &kv.key, plan);
+		for (auto& entry : b.map) {
+			auto& kv = obj->via.map.ptr[_entry_pos(*obj, entry.first, entry.second.second)];   // found by _plan_copy
+			entry.first = std::string_view(kv.key.via.str.ptr, kv.key.via.str.size);   // the same bytes: the same hash
+			if (entry.second.first._body) {
+				_commit_copy(*entry.second.first._body, &kv.key, plan);
 			}
-			if (node.mapped().second._body) {   // null: moved out of the index, not repointed
-				_commit_copy(*node.mapped().second._body, &kv.val, plan);
+			if (entry.second.second._body) {   // null: moved out of the index, not repointed
+				_commit_copy(*entry.second.second._body, &kv.val, plan);
 			}
-			b.map.insert(std::move(node));
 		}
 	} else if (b.get_type() == Type::ARRAY) {
 		for (size_t i = 0; i < b.array.size(); ++i) {

@@ -24,24 +24,31 @@
 // The MsgPack class, its nested Iterator and Body, and its msgpack adaptors.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <initializer_list>
 #include <iterator>
 #include <memory>
+#include <new>
 #include <ostream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 #include "msgpack_types.h"
 
 class MsgPack {
 	struct Body;
+	struct Block;
+	struct Pair;
+	struct Entry;
+	class Index;
 
 	template <typename T>
 	class Iterator;
@@ -51,6 +58,9 @@ class MsgPack {
 
 	MsgPack(const std::shared_ptr<Body>& b);
 	MsgPack(std::shared_ptr<Body>&& b);
+
+	// The handle that owns `b`: `b` itself, or for a link inside a block, an alias of the block.
+	static std::shared_ptr<Body> _owning(std::shared_ptr<Body> b) noexcept;
 
 	void _initializer_array(std::initializer_list<MsgPack> list);
 	void _initializer_map(std::initializer_list<MsgPack> list);
@@ -569,8 +579,82 @@ public:
 };
 
 
+// A key and its value as a map's index holds them.
+struct MsgPack::Pair {
+	MsgPack first;
+	MsgPack second;
+};
+
+
+// An entry of a map's index: the key's bytes in the tree, and its handles.
+struct MsgPack::Entry {
+	std::string_view first;
+	Pair second;
+};
+
+
+// A map's index (docs/mechanisms/map-blocks.md): the bodies of its keys and values live in blocks, the first
+// of at least 8 keys and each one after it twice the size of the one before, and an open-addressing table of
+// slot numbers finds them by key. A body never moves. The handles inside a block own nothing; the map's body
+// owns the first block, which owns the next, and a handle that leaves a block owns that block.
+class MsgPack::Index {
+	std::shared_ptr<Block> _first;
+
+	void _insert(std::uint32_t n, std::size_t hash) noexcept;
+	void _remove(std::uint32_t n, std::size_t hash) noexcept;
+
+public:
+	class iterator;
+
+	Index() = default;
+	Index(const Index&) = delete;
+	Index& operator=(const Index&) = delete;
+
+	static std::size_t hash(std::string_view key) noexcept;
+
+	iterator begin() const noexcept;
+	iterator end() const noexcept;
+	iterator find(std::string_view key) const noexcept;
+	iterator find(std::string_view key, std::size_t hash) const noexcept;
+	Pair& at(std::string_view key) const;
+	std::size_t size() const noexcept;
+	bool empty() const noexcept;
+
+	// Room for n more keys without allocating; a first block takes at least max(8, n, hint) keys. The block
+	// is the only allocation: when it fails nothing changed.
+	void reserve(std::size_t n, std::size_t hint);
+	// A key and its value in a slot that reserve() made room for. `parent` is the map's owning handle.
+	iterator emplace(std::string_view key, std::size_t hash, const std::shared_ptr<msgpack::zone>& zone,
+		const std::shared_ptr<Body>& parent, std::size_t pos, msgpack::object_kv* kv) noexcept;
+	void erase(iterator it) noexcept;
+	void rekey(iterator it, std::string_view key) noexcept;
+	void clear() noexcept;
+
+	// A handle outside this index's blocks holds one of them.
+	bool held() const noexcept;
+};
+
+
+class MsgPack::Index::iterator {
+	friend Index;
+
+	Block* _block;
+	std::uint32_t _i;
+
+	iterator(Block* block, std::uint32_t i) noexcept : _block(block), _i(i) { }
+	void _skip() noexcept;
+
+public:
+	Entry& operator*() const noexcept;
+	Entry* operator->() const noexcept { return &operator*(); }
+	iterator& operator++() noexcept;
+	bool operator==(const iterator& other) const noexcept { return _block == other._block && _i == other._i; }
+	bool operator!=(const iterator& other) const noexcept { return !operator==(other); }
+};
+
+
 struct MsgPack::Body {
-	std::unordered_map<std::string_view, std::pair<MsgPack, MsgPack>> map;
+	Index map;
 	std::vector<MsgPack> array;
 
 	mutable atomic_shared_ptr<const Data> _data;
@@ -591,6 +675,8 @@ struct MsgPack::Body {
 	msgpack::object* _obj;
 	size_t _capacity;
 	bool _view;
+	Block* _home;   // the block this body lives in; null for a body of its own
+	bool _lent;     // it dropped a child held outside, whose parent link is an alias of _home
 
 	// A view's entries in storage of its own: a map whose index met a repeated key folds here, and so its
 	// ancestors hold their entries here too, so the value's tree differs from the shared one (O7).
@@ -614,15 +700,18 @@ struct MsgPack::Body {
 		  _key(std::shared_ptr<Body>()),
 		  _obj(&_root),
 		  _capacity(size()),
-		  _view(view) { }
+		  _view(view),
+		  _home(nullptr),
+		  _lent(false) { }
 
-	// A node of the parent's tree, of the parent's kind.
+	// A node of the parent's tree, of the parent's kind; `home` is its block, if it lives in one.
 	Body(const std::shared_ptr<msgpack::zone>& zone,
 		 const std::shared_ptr<Body>& parent,
 		 bool is_key,
 		 size_t pos,
 		 const std::shared_ptr<Body>& key,
-		 msgpack::object* obj
+		 msgpack::object* obj,
+		 Block* home = nullptr
 		) : _flags(0),
 			_lock(false),
 			_initialized(false),
@@ -634,7 +723,9 @@ struct MsgPack::Body {
 			_key(key),
 			_obj(obj),
 			_capacity(size()),
-			_view(parent && parent->_view) { }
+			_view(parent && parent->_view),
+			_home(home),
+			_lent(false) { }
 
 	// A root over a deep copy of `v` in a zone of its own.
 	template <typename T>
@@ -651,7 +742,36 @@ struct MsgPack::Body {
 		  _key(std::shared_ptr<Body>()),
 		  _obj(&_root),
 		  _capacity(size()),
-		  _view(false) { }
+		  _view(false),
+		  _home(nullptr),
+		  _lent(false) { }
+
+	// An element from `from` on is held outside the array: moved out, or shared.
+	bool held_elements(size_t from) const noexcept {
+		for (size_t i = from; i < array.size(); ++i) {
+			if (!array[i]._body || array[i]._body.use_count() > 1) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// Drops the index of the children, or the elements, past `from`. A child held outside keeps a parent link
+	// that is an alias of this body's block, so the body is lent: its erase keeps it until the block goes.
+	void drop_elements(size_t from) noexcept {
+		if (held_elements(from)) {
+			_lent = true;
+		}
+		array.resize(from);
+	}
+
+	void drop_children() noexcept {
+		if (map.held()) {
+			_lent = true;
+		}
+		map.clear();
+		drop_elements(0);
+	}
 
 	MsgPack& at(size_t pos) {
 		return array.at(pos);
@@ -686,6 +806,371 @@ struct MsgPack::Body {
 		return _obj->type == msgpack::type::EXT ? (Type)(_obj->via.ext.type() | MSGPACK_EXT_BEGIN) : (Type)_obj->type;
 	}
 };
+
+
+// One allocation (allocate_shared's control block, then this block's slots, their states and a table) holding
+// the bodies of `cap` keys, slots numbered from `base` in the map's chain. The first block of a chain keeps the
+// chain's state; the newest block's table is the chain's.
+struct MsgPack::Block : std::enable_shared_from_this<Block> {
+	struct Slot {
+		Body key;
+		Body value;
+		Entry entry;
+		std::size_t hash;
+
+		Slot(std::string_view k, std::size_t h, const std::shared_ptr<msgpack::zone>& zone,
+			const std::shared_ptr<Body>& parent, std::size_t pos, msgpack::object_kv* kv, Block* home) noexcept
+			: key(zone, parent, true, 0, std::shared_ptr<Body>(), &kv->key, home),
+			  value(zone, parent, false, pos, std::shared_ptr<Body>(std::shared_ptr<Body>(), &key), &kv->val, home),
+			  entry{k, Pair{MsgPack(std::shared_ptr<Body>(std::shared_ptr<Body>(), &key)), MsgPack(std::shared_ptr<Body>(std::shared_ptr<Body>(), &value))}},
+			  hash(h) { }
+
+		// A handle outside the block reaches this slot: one of its handles moved out, or a child of its value
+		// is held or was dropped while held (lent), whose parent link is an alias of this block and would
+		// outlive the value.
+		bool held() const noexcept {
+			if (!entry.second.first._body || !entry.second.second._body || !value._key._body) {
+				return true;
+			}
+			return value._lent || value.map.held() || value.held_elements(0);
+		}
+	};
+
+	enum State : unsigned char { FREE, LIVE, KEPT };   // KEPT: erased while held, destroyed with the block
+
+	static constexpr std::size_t FIRST_KEYS = 8;
+
+	// Allocates through allocate_shared with room for `extra` bytes after the control block.
+	template <typename T>
+	struct Allocator {
+		using value_type = T;
+		std::size_t extra;
+		void** storage;
+
+		Allocator(std::size_t e, void** s) noexcept : extra(e), storage(s) { }
+		template <typename U>
+		Allocator(const Allocator<U>& other) noexcept : extra(other.extra), storage(other.storage) { }
+
+		T* allocate(std::size_t n) {
+			constexpr std::size_t align = alignof(std::max_align_t);
+			const std::size_t head = (n * sizeof(T) + align - 1) & ~(align - 1);
+			auto p = static_cast<unsigned char*>(::operator new(head + extra));
+			*storage = p + head;
+			return reinterpret_cast<T*>(p);
+		}
+		void deallocate(T* p, std::size_t) noexcept { ::operator delete(p); }
+
+		template <typename U>
+		bool operator==(const Allocator<U>& other) const noexcept { return extra == other.extra; }
+		template <typename U>
+		bool operator!=(const Allocator<U>& other) const noexcept { return extra != other.extra; }
+	};
+
+	unsigned char* const raw;   // the slots
+	State* const state;
+	std::uint32_t* const own_table;
+	const std::size_t own_mask;
+	const std::uint32_t base;
+	const std::uint32_t cap;
+	std::uint32_t used = 0;     // slots handed out, in order
+	std::shared_ptr<Block> next;
+
+	// The chain's, in its first block:
+	Block* fill = this;         // the block new slots come from
+	Block* tail = this;
+	std::uint32_t* table = own_table;
+	std::size_t mask = own_mask;
+	std::size_t count = 0;      // live keys
+	std::size_t free_count = 0;
+	std::uint32_t free_head = 0;   // a free slot's number + 1; its storage holds the next one's
+
+	static std::size_t table_size(std::size_t keys) noexcept {
+		std::size_t n = 16;
+		while (n < 2 * keys) {
+			n *= 2;
+		}
+		return n;
+	}
+
+	static std::size_t table_offset(std::size_t cap) noexcept {
+		return (cap * sizeof(Slot) + cap + alignof(std::uint32_t) - 1) & ~(alignof(std::uint32_t) - 1);
+	}
+
+	static std::shared_ptr<Block> make(std::size_t base, std::size_t cap, std::size_t keys) {
+		static_assert(alignof(Slot) <= alignof(std::max_align_t));
+		const std::size_t tsize = table_size(keys);
+		void* storage = nullptr;
+		return std::allocate_shared<Block>(Allocator<Block>(table_offset(cap) + tsize * sizeof(std::uint32_t), &storage),
+			&storage, static_cast<std::uint32_t>(base), static_cast<std::uint32_t>(cap), tsize);
+	}
+
+	Block(void** storage, std::uint32_t b, std::uint32_t c, std::size_t tsize) noexcept
+		: raw(static_cast<unsigned char*>(*storage)),
+		  state(reinterpret_cast<State*>(raw + c * sizeof(Slot))),
+		  own_table(reinterpret_cast<std::uint32_t*>(raw + table_offset(c))),
+		  own_mask(tsize - 1),
+		  base(b),
+		  cap(c) {
+		std::memset(state, FREE, c);
+		std::memset(own_table, 0, tsize * sizeof(std::uint32_t));
+	}
+
+	~Block() {
+		for (std::uint32_t i = 0; i < used; ++i) {
+			if (state[i] != FREE) {
+				std::destroy_at(&slot(i));
+			}
+		}
+	}
+
+	Block(const Block&) = delete;
+	Block& operator=(const Block&) = delete;
+
+	Slot& slot(std::uint32_t i) noexcept {
+		return *std::launder(reinterpret_cast<Slot*>(raw + i * sizeof(Slot)));
+	}
+
+	// The block of the chain's slot number n, and its place there.
+	std::pair<Block*, std::uint32_t> locate(std::uint32_t n) noexcept {
+		Block* b = this;
+		while (n >= b->base + b->cap) {
+			b = b->next.get();
+		}
+		return {b, n - b->base};
+	}
+};
+
+
+inline MsgPack::Entry& MsgPack::Index::iterator::operator*() const noexcept {
+	return _block->slot(_i).entry;
+}
+
+
+inline void MsgPack::Index::iterator::_skip() noexcept {
+	while (_block) {
+		if (_i < _block->used) {
+			if (_block->state[_i] == Block::LIVE) {
+				return;
+			}
+			++_i;
+		} else {
+			_block = _block->next.get();
+			_i = 0;
+		}
+	}
+}
+
+
+inline MsgPack::Index::iterator& MsgPack::Index::iterator::operator++() noexcept {
+	++_i;
+	_skip();
+	return *this;
+}
+
+
+inline std::size_t MsgPack::Index::hash(std::string_view key) noexcept {
+	return std::hash<std::string_view>{}(key);
+}
+
+
+inline MsgPack::Index::iterator MsgPack::Index::begin() const noexcept {
+	iterator it(_first.get(), 0);
+	it._skip();
+	return it;
+}
+
+
+inline MsgPack::Index::iterator MsgPack::Index::end() const noexcept {
+	return iterator(nullptr, 0);
+}
+
+
+inline MsgPack::Index::iterator MsgPack::Index::find(std::string_view key) const noexcept {
+	return find(key, hash(key));
+}
+
+
+inline MsgPack::Index::iterator MsgPack::Index::find(std::string_view key, std::size_t hash) const noexcept {
+	if (!_first) {
+		return end();
+	}
+	auto& chain = *_first;
+	for (std::size_t j = hash & chain.mask; chain.table[j]; j = (j + 1) & chain.mask) {
+		const auto [block, i] = chain.locate(chain.table[j] - 1);
+		const auto& s = block->slot(i);
+		if (s.hash == hash && s.entry.first == key) {
+			return iterator(block, i);
+		}
+	}
+	return end();
+}
+
+
+inline MsgPack::Pair& MsgPack::Index::at(std::string_view key) const {
+	auto it = find(key);
+	if (it == end()) {
+		throw std::out_of_range("MsgPack::Index::at");
+	}
+	return it->second;
+}
+
+
+inline std::size_t MsgPack::Index::size() const noexcept {
+	return _first ? _first->count : 0;
+}
+
+
+inline bool MsgPack::Index::empty() const noexcept {
+	return size() == 0;
+}
+
+
+inline void MsgPack::Index::_insert(std::uint32_t n, std::size_t hash) noexcept {
+	auto& chain = *_first;
+	std::size_t j = hash & chain.mask;
+	while (chain.table[j]) {
+		j = (j + 1) & chain.mask;
+	}
+	chain.table[j] = n + 1;
+}
+
+
+// Backward-shift deletion: the entries after the removed one move back into the gap, so no probe crosses a
+// hole and the table needs no tombstones.
+inline void MsgPack::Index::_remove(std::uint32_t n, std::size_t hash) noexcept {
+	auto& chain = *_first;
+	std::size_t i = hash & chain.mask;
+	while (chain.table[i] != n + 1) {
+		i = (i + 1) & chain.mask;
+	}
+	for (std::size_t k = (i + 1) & chain.mask; chain.table[k]; k = (k + 1) & chain.mask) {
+		const auto [block, at] = chain.locate(chain.table[k] - 1);
+		const std::size_t home = block->slot(at).hash & chain.mask;
+		if (((k - home) & chain.mask) >= ((k - i) & chain.mask)) {
+			chain.table[i] = chain.table[k];
+			i = k;
+		}
+	}
+	chain.table[i] = 0;
+}
+
+
+inline void MsgPack::Index::reserve(std::size_t n, std::size_t hint) {
+	if (!_first) {
+		if (n) {
+			const std::size_t cap = std::max({Block::FIRST_KEYS, n, hint});
+			if (cap >= UINT32_MAX) {
+				throw std::length_error("MsgPack map too large");
+			}
+			_first = Block::make(0, cap, cap);
+		}
+		return;
+	}
+	auto& chain = *_first;
+	std::size_t room = chain.free_count;
+	for (Block* b = chain.fill; b; b = b->next.get()) {
+		room += b->cap - b->used;
+	}
+	if (room >= n) {
+		return;
+	}
+	Block* tail = chain.tail;
+	const std::size_t total = std::size_t(tail->base) + tail->cap;
+	const std::size_t cap = std::max(2 * std::size_t(tail->cap), n - room);
+	if (total + cap >= UINT32_MAX) {
+		throw std::length_error("MsgPack map too large");
+	}
+	auto block = Block::make(total, cap, total + cap);   // nothing changed before it
+	for (auto it = begin(); it != end(); ++it) {
+		const auto& s = it._block->slot(it._i);
+		std::size_t j = s.hash & block->own_mask;
+		while (block->own_table[j]) {
+			j = (j + 1) & block->own_mask;
+		}
+		block->own_table[j] = it._block->base + it._i + 1;
+	}
+	chain.table = block->own_table;
+	chain.mask = block->own_mask;
+	tail->next = std::move(block);
+	chain.tail = tail->next.get();
+}
+
+
+inline MsgPack::Index::iterator MsgPack::Index::emplace(std::string_view key, std::size_t hash, const std::shared_ptr<msgpack::zone>& zone,
+	const std::shared_ptr<Body>& parent, std::size_t pos, msgpack::object_kv* kv) noexcept {
+	auto& chain = *_first;
+	Block* block;
+	std::uint32_t i;
+	if (chain.free_head) {
+		std::tie(block, i) = chain.locate(chain.free_head - 1);
+		std::memcpy(&chain.free_head, block->raw + i * sizeof(Block::Slot), sizeof(chain.free_head));
+		--chain.free_count;
+	} else {
+		while (chain.fill->used == chain.fill->cap) {
+			chain.fill = chain.fill->next.get();
+		}
+		block = chain.fill;
+		i = block->used++;
+	}
+	::new (block->raw + i * sizeof(Block::Slot)) Block::Slot(key, hash, zone, parent, pos, kv, block);
+	block->state[i] = Block::LIVE;
+	++chain.count;
+	_insert(block->base + i, hash);
+	return iterator(block, i);
+}
+
+
+inline void MsgPack::Index::erase(iterator it) noexcept {
+	auto& chain = *_first;
+	Block* block = it._block;
+	const std::uint32_t i = it._i;
+	auto& s = block->slot(i);
+	const std::uint32_t n = block->base + i;
+	_remove(n, s.hash);
+	--chain.count;
+	if (s.held()) {
+		block->state[i] = Block::KEPT;
+		return;
+	}
+	std::destroy_at(&s);
+	block->state[i] = Block::FREE;
+	std::memcpy(block->raw + i * sizeof(Block::Slot), &chain.free_head, sizeof(chain.free_head));
+	chain.free_head = n + 1;
+	++chain.free_count;
+}
+
+
+inline void MsgPack::Index::rekey(iterator it, std::string_view key) noexcept {
+	auto& s = it._block->slot(it._i);
+	const std::uint32_t n = it._block->base + it._i;
+	_remove(n, s.hash);
+	s.entry.first = key;
+	s.hash = hash(key);
+	_insert(n, s.hash);
+}
+
+
+inline void MsgPack::Index::clear() noexcept {
+	_first.reset();
+}
+
+
+inline bool MsgPack::Index::held() const noexcept {
+	for (auto* p = &_first; *p; p = &(*p)->next) {
+		if (p->use_count() > 1) {
+			return true;
+		}
+	}
+	return false;
+}
+
+
+inline std::shared_ptr<MsgPack::Body> MsgPack::_owning(std::shared_ptr<Body> b) noexcept {
+	if (b && b.use_count() == 0 && b->_home) {
+		return std::shared_ptr<Body>(b->_home->weak_from_this().lock(), b.get());
+	}
+	return b;
+}
 
 
 namespace msgpack {
