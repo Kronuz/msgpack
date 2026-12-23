@@ -45,9 +45,9 @@ inline MsgPack* MsgPack::_init_map(size_t pos) {
 	auto p = first;
 	// The index's one allocation, before anything changes: a block for every key from `pos`.
 	_body->map.reserve(static_cast<size_t>(pend - first), _body->_capacity);
-	// The children's parent link: an alias of the block this map lives in, if it lives in one, so it locks
-	// while that block lives and owns nothing the children are in.
-	const auto parent = _owning(_body);
+	// The children's parent link: an alias of the chain this map lives in, if it lives in one; a dropped
+	// index cuts the links of the children it keeps (Index::clear).
+	const auto parent = _link(_body);
 	try {
 		for (; p < pend; ++p) {
 			assert(p->key.type == msgpack::type::STR);
@@ -108,11 +108,11 @@ inline void MsgPack::_update_map(size_t pos) {
 		std::string_view str_key(p->key.via.str.ptr, p->key.via.str.size);
 		auto it = _body->map.find(str_key);
 		assert(it != _body->map.end());
-		auto& elem = it->second;
-		elem.first._body->_obj = &p->key;
-		elem.second._body->_obj = &p->val;
-		elem.second._body->_capacity = elem.second._body->size();
-		elem.second._body->_pos = pos;
+		auto& value = it.value();   // the slot's bodies: a handle moved out of the entry still reads it
+		it.key()._obj = &p->key;
+		value._obj = &p->val;
+		value._capacity = value.size();
+		value._pos = pos;
 	}
 }
 
@@ -129,7 +129,12 @@ inline MsgPack* MsgPack::_init_array(size_t pos) {
 
 	MsgPack* ret = nullptr;
 	const size_t start = pos;
-	const auto parent = _owning(_body);   // as for a map's children
+	// An element moves out without a trace, so in a block its link is to the array's anchor, which expires
+	// with the array.
+	if (_body->_home && !_body->_anchor) {
+		_body->_anchor = std::shared_ptr<Body>(_body.get(), [](Body*) noexcept { });
+	}
+	const auto& parent = _body->_home ? _body->_anchor : _body;
 	try {
 		_body->array.reserve(_body->_capacity);
 		const auto pend = &_body->_obj->via.array.ptr[_body->_obj->via.array.size];

@@ -171,9 +171,9 @@ inline MsgPack::MsgPack(const MsgPack& other)
 }
 
 
-// A handle moved out of a block owns the block (_owning).
+// A handle moved out of a block body's place holds the block's chain (_leave).
 inline MsgPack::MsgPack(MsgPack&& other) noexcept
-	: _body(_owning(std::move(other._body))),
+	: _body(_leave(std::move(other._body))),
 	  _const_body(other._const_body)
 {
 }
@@ -250,8 +250,8 @@ inline MsgPack::MsgPack(Type type)
 
 inline MsgPack& MsgPack::operator=(MsgPack&& other) {
 	if (!_body) {
-		_body = _owning(std::move(other._body));
-		_const_body = other._const_body;
+		_body = _store(std::move(other._body));
+		_const_body = _body.get();
 	} else {
 		_assignment(std::move(other));
 	}
