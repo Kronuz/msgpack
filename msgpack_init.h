@@ -47,7 +47,7 @@ inline MsgPack* MsgPack::_init_map(size_t pos) {
 	_body->map.reserve(static_cast<size_t>(pend - first), _body->_capacity);
 	// The children's parent link: an alias of the block this map lives in, if it lives in one, so it locks
 	// while that block lives and owns nothing the children are in.
-	const auto parent = _owning(_body);
+	const auto parent = _body;
 	try {
 		for (; p < pend; ++p) {
 			assert(p->key.type == msgpack::type::STR);
