@@ -53,9 +53,8 @@ inline MsgPack* MsgPack::_init_map(size_t pos) {
 		assert(_body->map.empty());
 		auto pool = msgpack_detail::Pool::create(msgpack_detail::Pool::estimate(std::max<size_t>(MSGPACK_POOL_MIN_KEYS, _body->_capacity),
 			2, sizeof(Body) + 4 * sizeof(void*), sizeof(Body::Entry) + sizeof(Node)));
-		msgpack_detail::PoolAllocator<Body::Entry> alloc(pool);
-		pool->unref();   // the allocator holds it now
-		_body->map = Body::Map(0, _body->map.hash_function(), _body->map.key_eq(), alloc);
+		_body->map = Body::Map(0, _body->map.hash_function(), _body->map.key_eq(), msgpack_detail::PoolAllocator<Body::Entry>(pool));
+		_body->_hold.reset(pool);
 	}
 	if (_body->map.get_allocator().pool) {
 		_body->map.reserve(_body->_capacity);

@@ -573,9 +573,9 @@ public:
 namespace msgpack_detail {
 
 // A container's index memory (docs/design/map-ownership.md): its children's control blocks, hash nodes
-// and buckets come from chunks of its own, the first one sized at its first search. Every allocator copy
-// holds a reference, so the chunks go with the last control block or node, wherever it is released;
-// frees push onto per-size free lists that later allocations pop, so churn reuses.
+// and buckets come from chunks of its own, the first one sized at its first key. The pool lives while its
+// map holds it or any allocation from it is live, so the chunks go with the last of them, on whichever
+// thread releases it; frees push onto per-size free lists that later allocations pop, so churn reuses.
 class Pool {
 	struct Chunk {
 		Chunk* next;
@@ -588,8 +588,9 @@ class Pool {
 	static constexpr std::size_t lists = 6;
 	static constexpr std::size_t header = (sizeof(Chunk) + align - 1) / align * align;
 
-	std::atomic<long> _refs;
 	std::atomic_flag _busy = ATOMIC_FLAG_INIT;   // frees may come from another thread
+	long _live;                                  // allocations not freed yet, under the lock
+	bool _held;                                  // the map holds it (PoolHold)
 	Chunk* _chunks;                              // chained chunks, newest first; the first is this one's
 	char* _bump;
 	char* _end;
@@ -609,7 +610,7 @@ class Pool {
 	}
 
 	Pool(char* first, std::size_t bytes) noexcept
-		: _refs(1), _chunks(nullptr), _bump(first), _end(first + bytes), _last(bytes), _free{} { }
+		: _live(0), _held(true), _chunks(nullptr), _bump(first), _end(first + bytes), _last(bytes), _free{} { }
 
 	~Pool() {
 		for (auto c = _chunks; c; ) {
@@ -635,14 +636,19 @@ public:
 		return ::new (mem) Pool(mem + self, bytes);
 	}
 
-	void ref() noexcept {
-		_refs.fetch_add(1, std::memory_order_relaxed);
+	void destroy() noexcept {
+		this->~Pool();
+		::operator delete(static_cast<void*>(this));
 	}
 
-	void unref() noexcept {
-		if (_refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-			this->~Pool();
-			::operator delete(static_cast<void*>(this));
+	// The map lets go: the pool goes now, or with its last live allocation.
+	void release() noexcept {
+		lock();
+		_held = false;
+		const bool dead = _live == 0;
+		unlock();
+		if (dead) {
+			destroy();
 		}
 	}
 
@@ -653,6 +659,7 @@ public:
 			if (f.size == n && f.head) {
 				void* p = f.head;
 				f.head = *static_cast<void**>(p);
+				++_live;
 				unlock();
 				return p;
 			}
@@ -675,6 +682,7 @@ public:
 		}
 		void* p = _bump;
 		_bump += n;
+		++_live;
 		unlock();
 		return p;
 	}
@@ -682,20 +690,23 @@ public:
 	// Single objects (control blocks, nodes) go on their size's free list. An array (a bucket array outgrown
 	// by a rehash) stays in its chunk until the pool goes: rehashes double, so that is bounded by the peak.
 	void deallocate(void* p, std::size_t n, bool single) noexcept {
-		if (!single) {
-			return;
-		}
 		n = round(n);
 		lock();
-		for (auto& f : _free) {
-			if (f.size == n || f.size == 0) {
-				f.size = n;
-				*static_cast<void**>(p) = f.head;
-				f.head = p;
-				break;
+		if (single) {
+			for (auto& f : _free) {
+				if (f.size == n || f.size == 0) {
+					f.size = n;
+					*static_cast<void**>(p) = f.head;
+					f.head = p;
+					break;
+				}
 			}
 		}
+		const bool dead = --_live == 0 && !_held;
 		unlock();
+		if (dead) {
+			destroy();
+		}
 	}
 };
 
@@ -712,33 +723,10 @@ struct PoolAllocator {
 
 	PoolAllocator() noexcept : pool(nullptr) { }
 
-	explicit PoolAllocator(Pool* p) noexcept : pool(p) {
-		if (pool) {
-			pool->ref();
-		}
-	}
-
-	PoolAllocator(const PoolAllocator& o) noexcept : PoolAllocator(o.pool) { }
+	explicit PoolAllocator(Pool* p) noexcept : pool(p) { }
 
 	template <typename U>
-	PoolAllocator(const PoolAllocator<U>& o) noexcept : PoolAllocator(o.pool) { }
-
-	PoolAllocator& operator=(const PoolAllocator& o) noexcept {
-		if (o.pool) {
-			o.pool->ref();
-		}
-		if (pool) {
-			pool->unref();
-		}
-		pool = o.pool;
-		return *this;
-	}
-
-	~PoolAllocator() {
-		if (pool) {
-			pool->unref();
-		}
-	}
+	PoolAllocator(const PoolAllocator<U>& o) noexcept : pool(o.pool) { }
 
 	T* allocate(std::size_t n) {
 		if (pool) {
@@ -766,6 +754,30 @@ struct PoolAllocator {
 	}
 };
 
+
+// The map's hold on its pool. Declared before the map in a Body, so it lets go after the map is destroyed.
+class PoolHold {
+	Pool* _pool = nullptr;
+
+public:
+	PoolHold() noexcept = default;
+	PoolHold(const PoolHold&) = delete;
+	PoolHold& operator=(const PoolHold&) = delete;
+
+	~PoolHold() {
+		if (_pool) {
+			_pool->release();
+		}
+	}
+
+	void reset(Pool* pool) noexcept {
+		if (_pool) {
+			_pool->release();
+		}
+		_pool = pool;
+	}
+};
+
 }  // namespace msgpack_detail
 
 
@@ -774,6 +786,7 @@ struct MsgPack::Body {
 	using Map = std::unordered_map<std::string_view, std::pair<MsgPack, MsgPack>, std::hash<std::string_view>,
 		std::equal_to<std::string_view>, msgpack_detail::PoolAllocator<Entry>>;
 
+	msgpack_detail::PoolHold _hold;   // before `map`: destroyed after it
 	Map map;
 	std::vector<MsgPack> array;
 
