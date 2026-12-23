@@ -1,14 +1,17 @@
-// Allocation counts of unserialize, hash() and to_string() against the frozen implementation.
+// Allocation counts of unserialize, hash() and to_string() against the frozen implementation, and of a
+// map's index (docs/mechanisms/map-blocks.md).
 //
 // The counts are deterministic, unlike a timing, and they are where the cost was: an unpacker
-// zone copied into a second zone, a Body per node and an 8 KB buffer per leaf for hash(), and a
-// RapidJSON Document for to_string(). It counts global operator new calls and RapidJSON's
-// allocations, and the malloc calls of msgpack::zone (its chunks and its operator new).
+// zone copied into a second zone, a Body per node and an 8 KB buffer per leaf for hash(), a
+// RapidJSON Document for to_string(), and two bodies and a hash node per key of an indexed map.
+// It counts global operator new calls and RapidJSON's allocations, and the malloc calls of
+// msgpack::zone (its chunks and its operator new), and what of them is not freed yet.
 #ifndef NDEBUG
 #define NDEBUG
 #endif
 
 #include <atomic>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,43 +20,67 @@
 #include <memory>
 #include <new>
 #include <string>
+#include <tuple>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 static std::atomic<std::size_t> g_allocations{0};
 static std::atomic<std::size_t> g_bytes{0};
+static std::atomic<std::size_t> g_news{0};   // operator new calls alone: bodies, hash nodes, blocks
+static std::atomic<long> g_live{0};          // allocations not freed yet
 
 static void* counted_malloc(std::size_t n) {
 	++g_allocations;
 	g_bytes += n;
-	return std::malloc(n);
+	void* p = std::malloc(n);
+	if (p) {
+		++g_live;
+	}
+	return p;
 }
 
 static void* counted_realloc(void* p, std::size_t n) {
 	++g_allocations;
 	g_bytes += n;
-	return std::realloc(p, n);
+	void* q = std::realloc(p, n);
+	if (!p && q) {
+		++g_live;
+	}
+	return q;
+}
+
+static void counted_free(void* p) {
+	if (p) {
+		--g_live;
+	}
+	std::free(p);
 }
 
 void* operator new(std::size_t n) {
 	++g_allocations;
+	++g_news;
 	g_bytes += n;
 	if (void* p = std::malloc(n ? n : 1)) {
+		++g_live;
 		return p;
 	}
 	throw std::bad_alloc();
 }
 
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete(void* p) noexcept { counted_free(p); }
+void operator delete(void* p, std::size_t) noexcept { counted_free(p); }
 
-// msgpack::zone allocates with ::malloc: count those calls too.
+// msgpack::zone allocates with ::malloc and frees with ::free: count those calls too.
 #define malloc(size) counted_malloc(size)
+#define free(ptr) counted_free(ptr)
 #include "msgpack/zone.hpp"
+#undef free
 #undef malloc
 
 #define RAPIDJSON_MALLOC(size) counted_malloc(size)
 #define RAPIDJSON_REALLOC(ptr, new_size) counted_realloc(ptr, new_size)
-#define RAPIDJSON_FREE(ptr) std::free(ptr)
+#define RAPIDJSON_FREE(ptr) counted_free(ptr)
 
 #include "msgpack.h"
 #include "frozen_msgpack.h"
@@ -79,6 +106,196 @@ static std::size_t bytes(F&& f) {
 	std::size_t before = g_bytes;
 	f();
 	return g_bytes - before;
+}
+
+
+template <typename F>
+static std::size_t news(F&& f) {
+	std::size_t before = g_news;
+	f();
+	return g_news - before;
+}
+
+
+// Runs f and checks that everything it allocated is freed when it returns.
+template <typename F>
+static void balanced(const char* what, F&& f) {
+	const long before = g_live;
+	f();
+	const long after = g_live;
+	std::printf("%s: %ld allocations not freed\n", what, after - before);
+	CHECK(after == before);
+}
+
+
+// A map of n keys "k0".."k<n-1>", value i at key "k<i>", packed with msgpack-c alone.
+static std::string keys_wire(std::size_t n) {
+	msgpack::sbuffer buffer;
+	msgpack::packer<msgpack::sbuffer> packer(&buffer);
+	packer.pack_map(static_cast<uint32_t>(n));
+	for (std::size_t i = 0; i < n; ++i) {
+		packer.pack(std::string("k") + std::to_string(i));
+		packer.pack(i);
+	}
+	return std::string(buffer.data(), buffer.size());
+}
+
+
+// {"a": {"b": b, "c": 2}, "d": [1, {"e": e}]}, packed with msgpack-c alone.
+static std::string nested_wire(int b, int e) {
+	msgpack::sbuffer buffer;
+	msgpack::packer<msgpack::sbuffer> packer(&buffer);
+	packer.pack_map(2);
+	packer.pack(std::string("a"));
+	packer.pack_map(2);
+	packer.pack(std::string("b"));
+	packer.pack(b);
+	packer.pack(std::string("c"));
+	packer.pack(2);
+	packer.pack(std::string("d"));
+	packer.pack_array(2);
+	packer.pack(1);
+	packer.pack_map(1);
+	packer.pack(std::string("e"));
+	packer.pack(e);
+	return std::string(buffer.data(), buffer.size());
+}
+
+
+// The blocks of a map grown by k puts: a first block of 8 keys, then each one twice the one before.
+static std::size_t chained_blocks(std::size_t k) {
+	std::size_t blocks = 0;
+	for (std::size_t room = 0, cap = 8; room < k; room += cap, cap *= 2) {
+		++blocks;
+	}
+	return blocks;
+}
+
+
+// A map's index is one block (two bodies a key, and its table), so a search of a decoded map of k keys
+// allocates once; puts into a new map fill a first block of 8 keys and then chain blocks twice the size;
+// and every block goes when the map goes.
+static void map_blocks() {
+	for (std::size_t k : {std::size_t(1), std::size_t(8), std::size_t(9), std::size_t(1000)}) {
+		const std::string wire = keys_wire(k);
+		balanced("a decoded map's search", [&] {
+			MsgPack m = MsgPack::unserialize(wire);
+			const std::size_t first = news([&] { CHECK(m.find("k0") != m.end()); });
+			std::printf("decoded map of %zu keys: its first search makes %zu allocations\n", k, first);
+			CHECK(first == 1);
+			CHECK(news([&] { CHECK(m.find(std::string("k") + std::to_string(k - 1)) != m.end()); }) == 0);
+			for (std::size_t i = 0; i < k; ++i) {
+				CHECK(m.at(std::string("k") + std::to_string(i)).u64() == i);
+			}
+			CHECK(m.find("missing") == m.end());
+			CHECK(m.size() == k);
+			CHECK(m.serialize() == wire);
+		});
+
+		balanced("puts into a new map", [&] {
+			MsgPack m = MsgPack::MAP();
+			std::vector<std::string> keys;
+			for (std::size_t i = 0; i < k; ++i) {
+				keys.push_back(std::string("k") + std::to_string(i));
+			}
+			const std::size_t grown = news([&] {
+				for (std::size_t i = 0; i < k; ++i) {
+					m.put(keys[i], i);
+				}
+			});
+			std::printf("%zu puts into a new map: %zu allocations, %zu blocks expected\n", k, grown, chained_blocks(k));
+			CHECK(grown == chained_blocks(k));
+			CHECK(m.size() == k);
+			for (std::size_t i = 0; i < k; ++i) {
+				CHECK(m.at(keys[i]).u64() == i);
+			}
+			CHECK(m.serialize() == wire);
+		});
+	}
+
+	balanced("an empty map", [&] {
+		MsgPack m = MsgPack::unserialize(keys_wire(0));
+		CHECK(news([&] { CHECK(m.find("k0") == m.end()); }) == 0);
+	});
+
+	// A nested map changed after its search: one block per map searched, none for the change, and the root
+	// serializes the new value.
+	balanced("a nested map changed after a search", [&] {
+		MsgPack m = MsgPack::unserialize(nested_wire(1, 3));
+		CHECK(news([&] { CHECK(m.at("a").at("b").u64() == 1); }) == 2);
+		CHECK(news([&] { m.at("a").put("b", 5); }) == 0);
+		CHECK(m.at("a").at("b").u64() == 5);
+		CHECK(m.serialize() == nested_wire(5, 3));
+	});
+
+	// A view changed after a search copies itself from its root, which the nested bodies reach through
+	// their parents: the copy has the new values, the shared tree keeps the old ones.
+	balanced("a view's nested map changed after a search", [&] {
+		const std::string wire = nested_wire(1, 3);
+		auto zone = std::make_shared<msgpack::zone>();
+		MsgPack v = MsgPack::unserialize(wire, zone);
+		MsgPack other = MsgPack::unserialize(wire, zone);
+		CHECK(v.at("a").at("b").u64() == 1);
+		CHECK(v.at("d").at(1).at("e").u64() == 3);
+		try {
+			v.at("a").put("b", 5);
+			v.at("d").at(1).put("e", 7);
+		} catch (const std::exception& exc) {
+			std::fprintf(stderr, "a view's nested write threw: %s\n", exc.what());
+			CHECK(false);
+		}
+		CHECK(v.serialize() == nested_wire(5, 7));
+		CHECK(other.serialize() == wire);
+	});
+
+	// A key renamed in a nested map after a search: the key's parent is found, and its index follows.
+	balanced("a nested key renamed after a search", [&] {
+		MsgPack m = MsgPack::unserialize(nested_wire(1, 3));
+		auto& inner = m.at("a");
+		for (auto it = inner.begin(); it != inner.end(); ++it) {
+			if (it->str() == "b") {
+				*it = "x";
+			}
+		}
+		CHECK(inner.find("b") == inner.end());
+		CHECK(inner.find("x") != inner.end());
+		CHECK(inner.at("x").u64() == 1);
+		CHECK(inner.at("c").u64() == 2);
+		CHECK(inner.size() == 2);
+	});
+
+	// Erasing and putting back reuses the erased key's place in the block.
+	balanced("erase and put", [&] {
+		MsgPack m = MsgPack::unserialize(keys_wire(9));
+		CHECK(m.at("k0").u64() == 0);
+		CHECK(news([&] {
+			for (std::size_t i = 0; i < 100; ++i) {
+				CHECK(m.erase("k3") == 1);
+				m.put("k3", i);
+			}
+		}) == 0);
+		CHECK(m.at("k3").u64() == 99);
+		CHECK(m.size() == 9);
+		for (std::size_t i = 0; i < 9; ++i) {
+			CHECK(m.find(std::string("k") + std::to_string(i)) != m.end());
+		}
+	});
+
+	// A handle moved out of a map keeps its block: readable after the map goes, and freed after it.
+	balanced("a value and a key moved out of a map", [&] {
+		std::vector<MsgPack> kept;
+		{
+			MsgPack m = MsgPack::unserialize(nested_wire(1, 3));
+			kept.emplace_back(std::move(m.at("a")));
+			auto it = m.begin();
+			kept.emplace_back(std::move(*it));
+		}
+		CHECK(kept[0].at("b").u64() == 1);
+		CHECK(kept[0].at("c").u64() == 2);
+		CHECK(kept[1].str() == "a");
+	});
+
+	std::printf("map blocks OK\n");
 }
 
 
@@ -133,6 +350,8 @@ int main() {
 	CHECK(new_json_bytes * 8 < old_json_bytes);
 	CHECK(old_doc.to_string() == new_doc.to_string());
 	CHECK(old_doc.to_string(2) == new_doc.to_string(2));
+
+	map_blocks();
 
 	std::printf("msgpack allocations OK\n");
 	return 0;
