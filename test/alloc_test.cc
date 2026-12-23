@@ -50,6 +50,15 @@ static void* counted_realloc(void* p, std::size_t n) {
 	return q;
 }
 
+// The zone's finalizer array grows with ::realloc: only what it adds to the live allocations is counted.
+static void* zone_realloc(void* p, std::size_t n) {
+	void* q = std::realloc(p, n);
+	if (!p && q) {
+		++g_live;
+	}
+	return q;
+}
+
 static void counted_free(void* p) {
 	if (p) {
 		--g_live;
@@ -73,9 +82,11 @@ void operator delete(void* p, std::size_t) noexcept { counted_free(p); }
 
 // msgpack::zone allocates with ::malloc and frees with ::free: count those calls too.
 #define malloc(size) counted_malloc(size)
+#define realloc(ptr, size) zone_realloc(ptr, size)
 #define free(ptr) counted_free(ptr)
 #include "msgpack/zone.hpp"
 #undef free
+#undef realloc
 #undef malloc
 
 #define RAPIDJSON_MALLOC(size) counted_malloc(size)
@@ -286,13 +297,13 @@ static void map_blocks() {
 		std::vector<MsgPack> kept;
 		{
 			MsgPack m = MsgPack::unserialize(nested_wire(1, 3));
-			kept.emplace_back(std::move(m.at("a")));
 			auto it = m.begin();
-			kept.emplace_back(std::move(*it));
+			kept.emplace_back(std::move(*it));   // the key first: the iterator reads it through its value
+			kept.emplace_back(std::move(m.at("a")));
 		}
-		CHECK(kept[0].at("b").u64() == 1);
-		CHECK(kept[0].at("c").u64() == 2);
-		CHECK(kept[1].str() == "a");
+		CHECK(kept[0].str() == "a");
+		CHECK(kept[1].at("b").u64() == 1);
+		CHECK(kept[1].at("c").u64() == 2);
 	});
 
 	std::printf("map blocks OK\n");

@@ -24,6 +24,7 @@
 // The MsgPack class, its nested Iterator and Body, and its msgpack adaptors.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -569,8 +570,211 @@ public:
 };
 
 
+namespace msgpack_detail {
+
+// A container's index memory (docs/design/map-ownership.md): its children's control blocks, hash nodes
+// and buckets come from chunks of its own, the first one sized at its first search. Every allocator copy
+// holds a reference, so the chunks go with the last control block or node, wherever it is released;
+// frees push onto per-size free lists that later allocations pop, so churn reuses.
+class Pool {
+	struct Chunk {
+		Chunk* next;
+	};
+	struct FreeList {
+		std::size_t size;
+		void* head;
+	};
+	static constexpr std::size_t align = alignof(std::max_align_t);
+	static constexpr std::size_t lists = 6;
+	static constexpr std::size_t header = (sizeof(Chunk) + align - 1) / align * align;
+
+	std::atomic<long> _refs;
+	std::atomic_flag _busy = ATOMIC_FLAG_INIT;   // frees may come from another thread
+	Chunk* _chunks;                              // chained chunks, newest first; the first is this one's
+	char* _bump;
+	char* _end;
+	std::size_t _last;                           // bytes of the newest chunk
+	FreeList _free[lists];
+
+	static std::size_t round(std::size_t n) noexcept {
+		return (n + align - 1) / align * align;
+	}
+
+	void lock() noexcept {
+		while (_busy.test_and_set(std::memory_order_acquire)) { }
+	}
+
+	void unlock() noexcept {
+		_busy.clear(std::memory_order_release);
+	}
+
+	Pool(char* first, std::size_t bytes) noexcept
+		: _refs(1), _chunks(nullptr), _bump(first), _end(first + bytes), _last(bytes), _free{} { }
+
+	~Pool() {
+		for (auto c = _chunks; c; ) {
+			auto next = c->next;
+			::operator delete(c);
+			c = next;
+		}
+	}
+
+public:
+	// The bytes a container of `entries` children takes: `bodies` control blocks of `body` bytes (a key's
+	// and a value's) and a node each, and three bucket pointers each for the bucket arrays its rehashes
+	// make (a prime count at or over the size, growing by about twice).
+	static std::size_t estimate(std::size_t entries, std::size_t bodies, std::size_t body, std::size_t node) noexcept {
+		return entries * (bodies * round(body) + round(node) + 3 * sizeof(void*)) + 4 * sizeof(void*);
+	}
+
+	// One allocation: this header and the first chunk.
+	static Pool* create(std::size_t bytes) {
+		bytes = round(bytes);
+		const std::size_t self = round(sizeof(Pool));
+		auto mem = static_cast<char*>(::operator new(self + bytes));
+		return ::new (mem) Pool(mem + self, bytes);
+	}
+
+	void ref() noexcept {
+		_refs.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	void unref() noexcept {
+		if (_refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+			this->~Pool();
+			::operator delete(static_cast<void*>(this));
+		}
+	}
+
+	void* allocate(std::size_t n) {
+		n = round(n);
+		lock();
+		for (auto& f : _free) {
+			if (f.size == n && f.head) {
+				void* p = f.head;
+				f.head = *static_cast<void**>(p);
+				unlock();
+				return p;
+			}
+		}
+		if (static_cast<std::size_t>(_end - _bump) < n) {
+			// A chunk twice the last, or the request's size.
+			std::size_t bytes = std::max(2 * _last, n);
+			Chunk* c;
+			try {
+				c = static_cast<Chunk*>(::operator new(header + bytes));
+			} catch (...) {
+				unlock();
+				throw;
+			}
+			c->next = _chunks;
+			_chunks = c;
+			_bump = reinterpret_cast<char*>(c) + header;
+			_end = _bump + bytes;
+			_last = bytes;
+		}
+		void* p = _bump;
+		_bump += n;
+		unlock();
+		return p;
+	}
+
+	// Single objects (control blocks, nodes) go on their size's free list. An array (a bucket array outgrown
+	// by a rehash) stays in its chunk until the pool goes: rehashes double, so that is bounded by the peak.
+	void deallocate(void* p, std::size_t n, bool single) noexcept {
+		if (!single) {
+			return;
+		}
+		n = round(n);
+		lock();
+		for (auto& f : _free) {
+			if (f.size == n || f.size == 0) {
+				f.size = n;
+				*static_cast<void**>(p) = f.head;
+				f.head = p;
+				break;
+			}
+		}
+		unlock();
+	}
+};
+
+
+// An allocator over a Pool; without one (a container not indexed yet), the global heap.
+template <typename T>
+struct PoolAllocator {
+	using value_type = T;
+	using propagate_on_container_copy_assignment = std::true_type;
+	using propagate_on_container_move_assignment = std::true_type;
+	using propagate_on_container_swap = std::true_type;
+
+	Pool* pool;
+
+	PoolAllocator() noexcept : pool(nullptr) { }
+
+	explicit PoolAllocator(Pool* p) noexcept : pool(p) {
+		if (pool) {
+			pool->ref();
+		}
+	}
+
+	PoolAllocator(const PoolAllocator& o) noexcept : PoolAllocator(o.pool) { }
+
+	template <typename U>
+	PoolAllocator(const PoolAllocator<U>& o) noexcept : PoolAllocator(o.pool) { }
+
+	PoolAllocator& operator=(const PoolAllocator& o) noexcept {
+		if (o.pool) {
+			o.pool->ref();
+		}
+		if (pool) {
+			pool->unref();
+		}
+		pool = o.pool;
+		return *this;
+	}
+
+	~PoolAllocator() {
+		if (pool) {
+			pool->unref();
+		}
+	}
+
+	T* allocate(std::size_t n) {
+		if (pool) {
+			return static_cast<T*>(pool->allocate(n * sizeof(T)));
+		}
+		return std::allocator<T>().allocate(n);
+	}
+
+	void deallocate(T* p, std::size_t n) noexcept {
+		if (pool) {
+			pool->deallocate(p, n * sizeof(T), n == 1);
+		} else {
+			std::allocator<T>().deallocate(p, n);
+		}
+	}
+
+	template <typename U>
+	bool operator==(const PoolAllocator<U>& o) const noexcept {
+		return pool == o.pool;
+	}
+
+	template <typename U>
+	bool operator!=(const PoolAllocator<U>& o) const noexcept {
+		return pool != o.pool;
+	}
+};
+
+}  // namespace msgpack_detail
+
+
 struct MsgPack::Body {
-	std::unordered_map<std::string_view, std::pair<MsgPack, MsgPack>> map;
+	using Entry = std::pair<const std::string_view, std::pair<MsgPack, MsgPack>>;
+	using Map = std::unordered_map<std::string_view, std::pair<MsgPack, MsgPack>, std::hash<std::string_view>,
+		std::equal_to<std::string_view>, msgpack_detail::PoolAllocator<Entry>>;
+
+	Map map;
 	std::vector<MsgPack> array;
 
 	mutable atomic_shared_ptr<const Data> _data;

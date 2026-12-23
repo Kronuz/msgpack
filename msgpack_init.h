@@ -40,7 +40,21 @@ inline MsgPack* MsgPack::_init_map(size_t pos) {
 			THROW(msgpack::type_error, "MAP keys must be of type STR");
 		}
 	}
-	_body->map.reserve(_body->_capacity);
+	if (pos == _body->_obj->via.map.size && !_body->map.get_allocator().pool) {
+		// Nothing to index yet: the pool waits for the first key.
+	} else if (!_body->map.get_allocator().pool) {
+		// The first key: one chunk for the bodies, nodes and buckets of max(8, capacity) keys.
+		using Node = std::pair<void*, std::size_t>;   // a hash node's next and hash, beside its entry
+		assert(_body->map.empty());
+		auto pool = msgpack_detail::Pool::create(msgpack_detail::Pool::estimate(std::max<size_t>(8, _body->_capacity),
+			2, sizeof(Body) + 4 * sizeof(void*), sizeof(Body::Entry) + sizeof(Node)));
+		msgpack_detail::PoolAllocator<Body::Entry> alloc(pool);
+		pool->unref();   // the allocator holds it now
+		_body->map = Body::Map(0, _body->map.hash_function(), _body->map.key_eq(), alloc);
+	}
+	if (_body->map.get_allocator().pool) {
+		_body->map.reserve(_body->_capacity);
+	}
 	auto pend = &_body->_obj->via.map.ptr[_body->_obj->via.map.size];
 	auto first = &_body->_obj->via.map.ptr[pos];
 	auto p = first;
@@ -50,8 +64,9 @@ inline MsgPack* MsgPack::_init_map(size_t pos) {
 			std::string_view str_key(p->key.via.str.ptr, p->key.via.str.size);
 			auto pit = _body->map.find(str_key);
 			if (pit == _body->map.end()) {
-				auto last_key = MsgPack(std::make_shared<Body>(_body->_zone, _body, true, 0, nullptr, &p->key));
-				auto last_val = MsgPack(std::make_shared<Body>(_body->_zone, _body, false, pos++, last_key._body, &p->val));
+				const msgpack_detail::PoolAllocator<Body> alloc(_body->map.get_allocator());
+				auto last_key = MsgPack(std::allocate_shared<Body>(alloc, _body->_zone, _body, true, 0, nullptr, &p->key));
+				auto last_val = MsgPack(std::allocate_shared<Body>(alloc, _body->_zone, _body, false, pos++, last_key._body, &p->val));
 				pit = _body->map.emplace(
 					std::piecewise_construct,
 					std::forward_as_tuple(std::move(str_key)),
@@ -553,7 +568,7 @@ inline void MsgPack::_own_entries(Body& b) {
 struct MsgPack::CopyPlan {
 	std::shared_ptr<msgpack::zone> zone;
 	msgpack::object root;
-	std::vector<std::vector<std::unordered_map<std::string_view, std::pair<MsgPack, MsgPack>>::node_type>> maps;
+	std::vector<std::vector<Body::Map::node_type>> maps;
 	size_t next_map = 0;
 };
 
