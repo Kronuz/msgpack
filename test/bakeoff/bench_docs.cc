@@ -1,6 +1,7 @@
 // Map-ownership bake-off (docs/design/map-ownership.md): an indexing-shaped walk over C-logs-like and
 // C-wiki-like documents. Each document is decoded, every map and array is iterated and every value read
-// (Xapiand's index_item walk), a new map takes 5 (logs) or 2 (wiki) puts, and everything is dropped.
+// (Xapiand's index_item walk), the document's map takes 5 (logs) or 2 (wiki) puts (indexing-allocations D2:
+// 5 and 2 puts per C-logs document land on indexed maps), and everything is dropped.
 //
 // Built with -DCOUNTING: operator new calls and bytes per document, and the live bytes of a batch of
 // 1,000 indexed documents held at once. Built without: ns per document, best of the rounds.
@@ -113,16 +114,15 @@ static void walk(MsgPack& o) {
 	}
 }
 
-// One document indexed: decoded, walked, a few direct lookups, and a new map of `puts` entries.
-static MsgPack index_doc(const std::string& wire, int puts, MsgPack& data) {
+// One document indexed: decoded, walked, a few direct lookups, and `puts` entries put into its map.
+static MsgPack index_doc(const std::string& wire, int puts) {
 	MsgPack d = MsgPack::unserialize(wire);
 	walk(d);
 	g_sink += d.find("meta") != d.end();
 	g_sink += d.find("_id") != d.end();
-	data = MsgPack::MAP();
 	static const char* names[] = {"_id", "_version", "_type", "_slot", "_shard"};
 	for (int p = 0; p < puts; ++p) {
-		data.put(names[p], p);
+		d.put(names[p], p);
 	}
 	return d;
 }
@@ -148,8 +148,7 @@ int main(int argc, char** argv) {
 		// Allocations per document, all of them freed after each one.
 		const long n0 = g_news, l0 = g_live;
 		for (auto& w : c.wires) {
-			MsgPack data;
-			MsgPack d = index_doc(w, c.puts, data);
+			MsgPack d = index_doc(w, c.puts);
 		}
 		const double per_doc = double(g_news - n0) / double(c.wires.size());
 		// Only the index: the same documents decoded and dropped, not walked.
@@ -158,16 +157,20 @@ int main(int argc, char** argv) {
 			MsgPack d = MsgPack::unserialize(w);
 		}
 		const double decode_per_doc = double(g_news - u0) / double(c.wires.size());
-		// A batch held at once: the live bytes of 1,000 indexed documents, and the peak.
-		std::vector<MsgPack> batch, datas(1000);
-		const long b0 = g_live_bytes;
-		g_peak_bytes = g_live_bytes;
-		for (int i = 0; i < 1000; ++i) {
-			batch.push_back(index_doc(c.wires[std::size_t(i)], c.puts, datas[std::size_t(i)]));
+		// A batch held at once: the live bytes of 1,000 indexed documents (their decoded zones are malloc's,
+		// not counted), and the peak.
+		long held, peak;
+		{
+			std::vector<MsgPack> batch;
+			batch.reserve(1000);
+			const long b0 = g_live_bytes;
+			g_peak_bytes = g_live_bytes;
+			for (int i = 0; i < 1000; ++i) {
+				batch.push_back(index_doc(c.wires[std::size_t(i)], c.puts));
+			}
+			held = g_live_bytes - b0;
+			peak = g_peak_bytes - b0;
 		}
-		const long held = g_live_bytes - b0, peak = g_peak_bytes - b0;
-		batch.clear();
-		datas.clear();
 		std::printf("%s: %.2f allocations per document (%.2f decode, %.2f index), batch of 1000 holds %ld bytes "
 			"(%.0f per document), peak %ld; live after %ld\n", c.name, per_doc, decode_per_doc, per_doc - decode_per_doc,
 			held, double(held) / 1000.0, peak, g_live - l0);
@@ -180,8 +183,7 @@ int main(int argc, char** argv) {
 		for (int r = 0; r < rounds; ++r) {
 			auto t0 = std::chrono::steady_clock::now();
 			for (auto& w : c.wires) {
-				MsgPack data;
-				MsgPack d = index_doc(w, c.puts, data);
+				MsgPack d = index_doc(w, c.puts);
 			}
 			ns.push_back(std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count() / double(c.wires.size()));
 		}

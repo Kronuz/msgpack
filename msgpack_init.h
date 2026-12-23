@@ -26,6 +26,10 @@
 
 #include "msgpack_class.h"
 
+#ifndef MSGPACK_POOL_MIN_KEYS
+#define MSGPACK_POOL_MIN_KEYS 8
+#endif
+
 inline MsgPack* MsgPack::_init_map(size_t pos) {
 	if (_body->_lock) {
 		assert(!_body->_lock);
@@ -43,10 +47,11 @@ inline MsgPack* MsgPack::_init_map(size_t pos) {
 	if (pos == _body->_obj->via.map.size && !_body->map.get_allocator().pool) {
 		// Nothing to index yet: the pool waits for the first key.
 	} else if (!_body->map.get_allocator().pool) {
-		// The first key: one chunk for the bodies, nodes and buckets of max(8, capacity) keys.
+		// The first key: one chunk for the bodies, nodes and buckets of max(8, capacity) keys (the bake-off
+		// measures other minimums through MSGPACK_POOL_MIN_KEYS).
 		using Node = std::pair<void*, std::size_t>;   // a hash node's next and hash, beside its entry
 		assert(_body->map.empty());
-		auto pool = msgpack_detail::Pool::create(msgpack_detail::Pool::estimate(std::max<size_t>(8, _body->_capacity),
+		auto pool = msgpack_detail::Pool::create(msgpack_detail::Pool::estimate(std::max<size_t>(MSGPACK_POOL_MIN_KEYS, _body->_capacity),
 			2, sizeof(Body) + 4 * sizeof(void*), sizeof(Body::Entry) + sizeof(Node)));
 		msgpack_detail::PoolAllocator<Body::Entry> alloc(pool);
 		pool->unref();   // the allocator holds it now
