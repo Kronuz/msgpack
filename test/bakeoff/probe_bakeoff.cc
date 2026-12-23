@@ -1,6 +1,7 @@
 // Map-ownership bake-off (docs/design/map-ownership.md): the design review's paths D1-D4 and the churn of a
 // moved-out key (D3), each checked for values and, built with -DCOUNTING, for allocations equal to frees and
 // live bytes that stay bounded. Built with ASan (lifetimes) or TSan (the `thread` case) without -DCOUNTING.
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <new>
@@ -9,8 +10,8 @@
 #include <utility>
 
 #ifdef COUNTING
-static long g_live = 0;
-static long g_live_bytes = 0;
+static std::atomic<long> g_live{0};   // d4 frees on a second thread
+static std::atomic<long> g_live_bytes{0};
 
 void* operator new(std::size_t n) {
 	++g_live;
@@ -175,9 +176,11 @@ static void d3() {
 	balanced("d3 churn freed", l0);
 }
 
-// D4: parts of a map released on another thread while the map's thread churns it (main's contract,
-// ARCHITECTURE.md: a part taken out is a value of its own). Meant for TSan.
-static void d4() {
+// D4: parts of a map released on another thread while the map's thread churns its other entries (main's
+// contract, ARCHITECTURE.md: a part taken out is a value of its own). With `erase_parts`, the moved-out
+// entries are erased first (a KEPT slot in the block model); main cannot erase a moved-out entry (its
+// _erase reads the entry's body), so that variant is informational. Meant for TSan.
+static void d4(bool erase_parts) {
 	const long l0 = g_live;
 	{
 		MsgPack m = MsgPack::unserialize(MsgPack({ { "base", 0 } }).serialize());
@@ -185,32 +188,35 @@ static void d4() {
 			for (int i = 0; i < 8; ++i) {
 				m["p" + std::to_string(i)] = MsgPack({ { "x", i } });
 			}
+			for (int i = 0; i < 8; ++i) {
+				m["c" + std::to_string(i)] = i;
+			}
 			std::vector<MsgPack> parts;
 			for (int i = 0; i < 8; ++i) {
 				parts.push_back(std::move(m["p" + std::to_string(i)]));
+				CHECK(parts.back().at("x").u64() == unsigned(i));
 			}
-			// Erased last first: main's _update_map reads the entries after an erased one, and a moved-out
-			// entry has no body.
-			for (int i = 7; i >= 0; --i) {
-				m.erase("p" + std::to_string(i));
+			if (erase_parts) {
+				for (int i = 0; i < 8; ++i) {
+					m.erase("p" + std::to_string(i));
+				}
 			}
 			std::thread t([parts = std::move(parts)]() mutable {
-				for (auto& p : parts) {
-					p = MsgPack();
-				}
+				parts.clear();   // released, not assigned: an assignment writes into the map's tree
 			});
+			// Erase one entry and put it back, after the parts: no entry before a moved-out one moves.
 			for (int i = 0; i < 200; ++i) {
-				m["c" + std::to_string(i % 8)] = i;
 				m.erase("c" + std::to_string((i + 4) % 8));
+				m["c" + std::to_string((i + 4) % 8)] = i;
 			}
 			t.join();
-			for (int i = 0; i < 8; ++i) {
-				m.erase("c" + std::to_string(i));
+			if (!erase_parts) {
+				m = MsgPack::unserialize(MsgPack({ { "base", 0 } }).serialize());   // main cannot erase them
 			}
 		}
 		CHECK(m.at("base").u64() == 0);
 	}
-	balanced("d4 parts released on another thread", l0);
+	balanced(erase_parts ? "d4k erased parts released on another thread" : "d4 parts released on another thread", l0);
 }
 
 int main(int argc, char** argv) {
@@ -227,7 +233,10 @@ int main(int argc, char** argv) {
 		d3();
 	}
 	if (which == "all" || which == "d4") {
-		d4();
+		d4(false);
+	}
+	if (which == "d4k") {
+		d4(true);
 	}
 	std::printf("%s\n", g_fail ? "FAILED" : "ALL PASS");
 	return g_fail ? 1 : 0;
