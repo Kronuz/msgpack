@@ -66,11 +66,13 @@ probes)
 		echo "$c exit=$rc $(grep -E '^(PASS|FAIL|RAN)|ERROR: AddressSanitizer|runtime error' "$OUT/bakeoff_asan_$c.log" | head -3 | tr '\n' ' ')"
 		[ $rc = 0 ] || fail=1
 	done
-	echo "== D4 (TSan)"
-	TSAN_OPTIONS=halt_on_error=1 "$OUT/probe_bakeoff_tsan" d4 > "$OUT/bakeoff_tsan.log" 2>&1
-	rc=$?
-	echo "d4 exit=$rc $(grep -E '^(RAN|FAIL)|WARNING: ThreadSanitizer' "$OUT/bakeoff_tsan.log" | head -3 | tr '\n' ' ')"
-	[ $rc = 0 ] || fail=1
+	echo "== D4 (TSan; d4k informational: main cannot erase a moved-out entry)"
+	for c in d4 d4k; do
+		TSAN_OPTIONS=halt_on_error=1 "$OUT/probe_bakeoff_tsan" $c > "$OUT/bakeoff_tsan_$c.log" 2>&1
+		rc=$?
+		echo "$c exit=$rc $(grep -E '^(RAN|FAIL)|WARNING: ThreadSanitizer|ERROR: ThreadSanitizer' "$OUT/bakeoff_tsan_$c.log" | head -3 | tr '\n' ' ')"
+		[ $c = d4k ] || [ $rc = 0 ] || fail=1
+	done
 	echo "== trace against main"
 	"$OUT/probe_diff" > "$OUT/diff.trace" || fail=1
 	"$OUT/probe_diff_main" > "$OUT/diff_main.trace" || fail=1
