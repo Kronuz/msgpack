@@ -4,6 +4,8 @@
 #                   ASan, TSan) and the 40-seed trace, diffed against main's (msgpack:38e58a0)
 #   run.sh count    the indexing walk's allocations and held bytes per document
 #   run.sh time     the indexing walk's ns per document (run it under quiet strict)
+# count and time take an optional source tree to build against instead of this checkout; BAKEOFF_CXXFLAGS adds
+# compiler flags (a variant's macros).
 # probe_count.cc, probe_diff.cc and probe_lifetime.cc are the correctness review's probes, unchanged.
 set -u
 S=$(cd "$(dirname "$0")/../.." && pwd)
@@ -25,7 +27,7 @@ mkdir -p "$OUT"
 build() {
 	name=$1 src=$2 file=$3
 	shift 3
-	c++ -std=gnu++20 "$DEF" -I"$src" $INC "$@" "$file" "$src/msgpack_patcher.cc" $LIBS -lpthread -o "$OUT/$name" || { echo "BUILD FAILED $name"; exit 1; }
+	c++ -std=gnu++20 "$DEF" -I"$src" $INC "$@" ${BAKEOFF_CXXFLAGS:-} "$file" "$src/msgpack_patcher.cc" $LIBS -lpthread -o "$OUT/$name" || { echo "BUILD FAILED $name"; exit 1; }
 }
 fail=0
 case $mode in
@@ -83,11 +85,11 @@ probes)
 	fi
 	;;
 count)
-	build bench_count "$S" "$T/bench_docs.cc" -O2 -DNDEBUG -DCOUNTING
+	build bench_count "${2:-$S}" "$T/bench_docs.cc" -O2 -DNDEBUG -DCOUNTING
 	"$OUT/bench_count" 20000 || fail=1
 	;;
 time)
-	build bench_time "$S" "$T/bench_docs.cc" -O2 -DNDEBUG
+	build bench_time "${2:-$S}" "$T/bench_docs.cc" -O2 -DNDEBUG
 	"$OUT/bench_time" 20000 9 || fail=1
 	;;
 *)
