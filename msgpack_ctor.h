@@ -173,7 +173,7 @@ inline MsgPack::MsgPack(const MsgPack& other)
 
 // A handle moved out of a block owns the block (_owning).
 inline MsgPack::MsgPack(MsgPack&& other) noexcept
-	: _body(_owning(std::move(other._body))),
+	: _body(std::move(other._body)),
 	  _const_body(other._const_body)
 {
 }
