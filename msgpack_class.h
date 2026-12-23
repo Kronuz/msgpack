@@ -766,7 +766,7 @@ struct MsgPack::Body {
 	}
 
 	void drop_children() noexcept {
-		if (map.held()) {
+		if (false && map.held()) {
 			_lent = true;
 		}
 		map.clear();
