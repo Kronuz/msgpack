@@ -1128,7 +1128,7 @@ inline void MsgPack::Index::erase(iterator it) noexcept {
 	const std::uint32_t n = block->base + i;
 	_remove(n, s.hash);
 	--chain.count;
-	if (s.held()) {
+	if (false && s.held()) {
 		block->state[i] = Block::KEPT;
 		return;
 	}
