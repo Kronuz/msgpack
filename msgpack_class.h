@@ -821,7 +821,7 @@ struct MsgPack::Block : std::enable_shared_from_this<Block> {
 		Slot(std::string_view k, std::size_t h, const std::shared_ptr<msgpack::zone>& zone,
 			const std::shared_ptr<Body>& parent, std::size_t pos, msgpack::object_kv* kv, Block* home) noexcept
 			: key(zone, parent, true, 0, std::shared_ptr<Body>(), &kv->key, home),
-			  value(zone, parent, false, pos, std::shared_ptr<Body>(std::shared_ptr<Body>(), &key), &kv->val, home),
+			  value(zone, parent, false, pos, std::shared_ptr<Body>(home->shared_from_this(), &key), &kv->val, home),
 			  entry{k, Pair{MsgPack(std::shared_ptr<Body>(std::shared_ptr<Body>(), &key)), MsgPack(std::shared_ptr<Body>(std::shared_ptr<Body>(), &value))}},
 			  hash(h) { }
 
