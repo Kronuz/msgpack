@@ -164,8 +164,7 @@ inline std::pair<size_t, MsgPack::iterator> MsgPack::_erase(std::string_view key
 				return std::make_pair(0, end());
 			}
 
-			auto& mobj = it->second.second;
-			auto pos_ = mobj._body->_pos;
+			auto pos_ = it.value()._pos;   // the slot's body, also when its handle moved out
 			assert(pos_ < _body->_obj->via.map.size);
 			auto p = &_body->_obj->via.map.ptr[pos_];
 			std::memmove(p, p + 1, (_body->_obj->via.map.size - pos_ - 1) * sizeof(msgpack::object_kv));
@@ -179,7 +178,7 @@ inline std::pair<size_t, MsgPack::iterator> MsgPack::_erase(std::string_view key
 				return std::make_pair(1, end());   // the last entry went: one erased, nothing after it
 			}
 
-			return std::make_pair(1, MsgPack::iterator(this, next->second.second._body->_pos));
+			return std::make_pair(1, MsgPack::iterator(this, next.value()._pos));
 		}
 		default:
 			THROW(msgpack::type_error, "{} is not iterable", enum_name(_body->get_type()));
