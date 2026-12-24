@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The map blocks' ownership mutants (docs/mechanisms/map-blocks.md, "Ownership rules"): each breaks one rule,
-and the test the table names for it must fail on a CHECK line (or, for the ASan-only ones, an ASan error).
+and the test the table names for it must fail on a CHECK line.
 
 usage: test/map_blocks/mutants.py REPO NAME   applies mutant NAME to REPO's headers in place
        test/map_blocks/mutants.py --list      names each mutant, its rule and the test that kills it"""
@@ -11,7 +11,7 @@ MUTANTS = {
     'own-place-owns': (1, 'msgpack_alloc', 'msgpack_class.h',
         'return std::shared_ptr<Body>(std::shared_ptr<Body>(), b.get());   // its own place',
         'return _leave(std::move(b));   // its own place'),
-    'holds-own-block': (2, 'msgpack_lifetime (ASan)', 'msgpack_class.h',
+    'holds-own-block': (2, 'msgpack_alloc, msgpack_lifetime', 'msgpack_class.h',
         'auto head = home->head->weak_from_this().lock();',
         'auto head = home->weak_from_this().lock();'),
     'erase-ignores-away': (3, 'msgpack_alloc, msgpack_lifetime', 'msgpack_class.h',

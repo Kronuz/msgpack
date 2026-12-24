@@ -47,15 +47,16 @@ static void ownership_own_place() {
 // Rule 2: a handle out of a later block of the chain holds the chain's first block, which owns the rest.
 static void ownership_first_block() {
 	balanced("a value of a later block moved out, erased, and its map dropped", [&] {
-		MsgPack h;
+		std::vector<MsgPack> held;   // a move constructs: an assignment into a value copies
 		{
 			MsgPack m = MsgPack::MAP();
 			for (int i = 0; i < 1000; ++i) {
 				m.put("k" + std::to_string(i), MsgPack({ { "v", i } }));
 			}
-			h = std::move(m.at("k999"));
+			held.emplace_back(std::move(m.at("k999")));
 			CHECK(m.erase("k999") == 1);
 		}
+		MsgPack& h = held[0];
 		CHECK(h.at("v").u64() == 999);
 		for (auto it = h.begin(); it != h.end(); ++it) {
 			*it = "w";   // the rename reaches h's index through the key's parent link, which holds the chain
@@ -147,14 +148,14 @@ static void ownership_stores() {
 	// A value moved into the place its sibling left, the sibling held past the map: the stored handle only links
 	// the chain it lives in, so the chain goes with the last outside handle.
 	balanced("a value moved into a sibling's emptied place", [&] {
-		MsgPack h;
+		std::vector<MsgPack> held;
 		{
 			MsgPack m = MsgPack::unserialize(ownership_wire());
-			h = std::move(m.at("a"));
-			m.at("a") = std::move(m.at("d"));
+			held.emplace_back(std::move(m.at("a")));
+			m.at("a") = std::move(m.at("d"));   // into the emptied handle: a store, not a copy
 			CHECK(m.at("a").at(1).at("e").u64() == 3);
 		}
-		CHECK(h.at("b").u64() == 1);
+		CHECK(held[0].at("b").u64() == 1);
 	});
 
 	balanced("a store into a sibling's subtree", [&] {
@@ -167,18 +168,20 @@ static void ownership_stores() {
 
 	// The array is held past its map, so nothing inside it may hold the map's chain.
 	balanced("a store into an array place, then 100 push_backs", [&] {
-		MsgPack arr;
-		MsgPack he;
+		std::vector<MsgPack> held;
+		held.reserve(2);
 		{
 			MsgPack m = MsgPack::unserialize(MsgPack({ { "arr", { 1, 2, 3 } }, { "v", { { "q", 1 } } } }).serialize());
-			he = std::move(m.at("arr").at(0));
+			held.emplace_back(std::move(m.at("arr").at(0)));
 			m.at("arr").at(0) = std::move(m.at("v"));
 			CHECK(m.at("arr").at(0).at("q").u64() == 1);
 			for (int i = 0; i < 100; ++i) {
 				m.at("arr").push_back(i);
 			}
-			arr = std::move(m.at("arr"));
+			held.emplace_back(std::move(m.at("arr")));
 		}
+		const MsgPack& he = held[0];
+		MsgPack& arr = held[1];
 		CHECK(he.u64() == 1);
 		CHECK(arr.size() == 103);
 		CHECK(arr.at(1).u64() == 2);
