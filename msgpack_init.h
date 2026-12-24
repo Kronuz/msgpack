@@ -61,6 +61,19 @@ inline MsgPack* MsgPack::_init_map(size_t pos) {
 		// growth keeps doubling; other libraries take the next prime as reserve would.
 		_body->map.rehash(std::bit_ceil(std::max<size_t>(4, _body->_capacity)));
 	}
+	// A new key's bodies, made by try_emplace only when the key is not in the index: one hash and one probe.
+	struct NewEntry {
+		const std::shared_ptr<Body>& parent;
+		msgpack::object_kv* kv;
+		size_t pos;
+
+		operator std::pair<MsgPack, MsgPack>() const {
+			const msgpack_detail::PoolAllocator<Body> alloc(parent->map.get_allocator());
+			auto key = MsgPack(std::allocate_shared<Body>(alloc, parent->_zone, parent, true, 0, nullptr, &kv->key));
+			auto val = MsgPack(std::allocate_shared<Body>(alloc, parent->_zone, parent, false, pos, key._body, &kv->val));
+			return { std::move(key), std::move(val) };
+		}
+	};
 	auto pend = &_body->_obj->via.map.ptr[_body->_obj->via.map.size];
 	auto first = &_body->_obj->via.map.ptr[pos];
 	auto p = first;
@@ -68,15 +81,9 @@ inline MsgPack* MsgPack::_init_map(size_t pos) {
 		for (; p < pend; ++p) {
 			assert(p->key.type == msgpack::type::STR);
 			std::string_view str_key(p->key.via.str.ptr, p->key.via.str.size);
-			auto pit = _body->map.find(str_key);
-			if (pit == _body->map.end()) {
-				const msgpack_detail::PoolAllocator<Body> alloc(_body->map.get_allocator());
-				auto last_key = MsgPack(std::allocate_shared<Body>(alloc, _body->_zone, _body, true, 0, nullptr, &p->key));
-				auto last_val = MsgPack(std::allocate_shared<Body>(alloc, _body->_zone, _body, false, pos++, last_key._body, &p->val));
-				pit = _body->map.emplace(
-					std::piecewise_construct,
-					std::forward_as_tuple(std::move(str_key)),
-					std::forward_as_tuple(std::move(last_key), std::move(last_val))).first;
+			auto [pit, inserted] = _body->map.try_emplace(str_key, NewEntry{ _body, p, pos });
+			if (inserted) {
+				++pos;
 			} else {
 				// A repeated key: the last value wins, in the position of the first. The entry
 				// moves into the value of the first one, and the entries after it move up by one.
