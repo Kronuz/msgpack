@@ -1296,7 +1296,7 @@ inline std::shared_ptr<MsgPack::Body> MsgPack::_store(std::shared_ptr<Body> b) c
 			return std::shared_ptr<Body>(std::shared_ptr<Body>(), b.get());   // its own place: `b`'s count goes
 		}
 	}
-	if (_owned_by(b)) {
+	if (false && _owned_by(b)) {
 		auto copy = std::make_shared<Body>(*b->_obj);   // a deep copy: `b`'s count goes with `b`
 		copy->_pos = b->_pos;   // the source's position, as a stored body keeps its own (N6)
 		return copy;
