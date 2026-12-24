@@ -53,8 +53,7 @@ inline MsgPack* MsgPack::_init_map(size_t pos) {
 		assert(_body->map.empty());
 		auto pool = msgpack_detail::Pool::create(msgpack_detail::Pool::estimate(std::max<size_t>(MSGPACK_POOL_MIN_KEYS, _body->_capacity),
 			2, sizeof(Body) + 4 * sizeof(void*), sizeof(Body::Entry) + sizeof(Node)));
-		_body->map = Body::Map(0, _body->map.hash_function(), _body->map.key_eq(), msgpack_detail::PoolAllocator<Body::Entry, true>(pool));
-		_body->_hold.reset(pool);
+		_body->map = Body::Table(0, _body->map.hash_function(), _body->map.key_eq(), msgpack_detail::PoolAllocator<Body::Entry, true>(pool));
 	}
 	if (_body->map.get_allocator().pool) {
 		// A power-of-two bucket count (at least 4) lets libc++ mask a hash instead of dividing it, and its

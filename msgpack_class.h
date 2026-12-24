@@ -593,7 +593,7 @@ class Pool {
 
 	std::atomic_flag _busy = ATOMIC_FLAG_INIT;   // frees may come from another thread
 	long _live;                                  // control blocks not freed yet, under the lock
-	bool _held;                                  // the map holds it (PoolHold)
+	bool _held;                                  // the map holds it (PoolIndex)
 	Chunk* _chunks;                              // chained chunks, newest first; the first is this one's
 	char* _bump;
 	char* _end;
@@ -798,26 +798,23 @@ struct PoolAllocator {
 };
 
 
-// The map's hold on its pool. Declared before the map in a Body, so it lets go after the map is destroyed.
-class PoolHold {
-	Pool* _pool = nullptr;
+// A map's index, holding the pool its allocator names: its nodes and buckets go first, then the hold.
+template <typename Table>
+struct PoolIndex : Table {
+	using Table::Table;
+	using Table::operator=;
 
-public:
-	PoolHold() noexcept = default;
-	PoolHold(const PoolHold&) = delete;
-	PoolHold& operator=(const PoolHold&) = delete;
+	PoolIndex() = default;
+	PoolIndex(const PoolIndex&) = delete;
+	PoolIndex& operator=(const PoolIndex&) = delete;
 
-	~PoolHold() {
-		if (_pool) {
-			_pool->release();
+	~PoolIndex() {
+		if (auto pool = this->get_allocator().pool) {
+			{
+				Table gone(std::move(static_cast<Table&>(*this)));   // leaves this one empty, owning nothing
+			}
+			pool->release();
 		}
-	}
-
-	void reset(Pool* pool) noexcept {
-		if (_pool) {
-			_pool->release();
-		}
-		_pool = pool;
 	}
 };
 
@@ -826,10 +823,10 @@ public:
 
 struct MsgPack::Body {
 	using Entry = std::pair<const std::string_view, std::pair<MsgPack, MsgPack>>;
-	using Map = std::unordered_map<std::string_view, std::pair<MsgPack, MsgPack>, std::hash<std::string_view>,
+	using Table = std::unordered_map<std::string_view, std::pair<MsgPack, MsgPack>, std::hash<std::string_view>,
 		std::equal_to<std::string_view>, msgpack_detail::PoolAllocator<Entry, true>>;
+	using Map = msgpack_detail::PoolIndex<Table>;
 
-	msgpack_detail::PoolHold _hold;   // before `map`: destroyed after it
 	Map map;
 	std::vector<MsgPack> array;
 
