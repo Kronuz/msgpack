@@ -575,10 +575,8 @@ namespace msgpack_detail {
 
 // A container's index memory (docs/design/map-ownership.md): its children's control blocks, hash nodes
 // and buckets come from chunks of its own, the first one sized at its first key. The pool lives while its
-// map holds it or any control block from it is live, so the chunks go with the last of them, on whichever
+// map holds it or any allocation from it is live, so the chunks go with the last of them, on whichever
 // thread releases it; frees push onto per-size free lists that later allocations pop, so churn reuses.
-// Nodes and buckets are the map's alone, made and freed by its own operations before it lets go: they
-// take no lock and no count. Control blocks may be freed on any thread, so they take both.
 class Pool {
 	struct Chunk {
 		Chunk* next;
@@ -592,14 +590,13 @@ class Pool {
 	static constexpr std::size_t header = (sizeof(Chunk) + align - 1) / align * align;
 
 	std::atomic_flag _busy = ATOMIC_FLAG_INIT;   // frees may come from another thread
-	long _live;                                  // control blocks not freed yet, under the lock
+	long _live;                                  // allocations not freed yet, under the lock
 	bool _held;                                  // the map holds it (PoolIndex)
 	Chunk* _chunks;                              // chained chunks, newest first; the first is this one's
 	char* _bump;
 	char* _end;
 	std::size_t _last;                           // bytes of the newest chunk
-	FreeList _free[lists];                       // control blocks', under the lock
-	FreeList _local[1];                          // nodes', the map's own
+	FreeList _free[lists];
 
 	static std::size_t round(std::size_t n) noexcept {
 		return (n + align - 1) / align * align;
@@ -614,7 +611,7 @@ class Pool {
 	}
 
 	Pool(char* first, std::size_t bytes) noexcept
-		: _live(0), _held(true), _chunks(nullptr), _bump(first), _end(first + bytes), _last(bytes), _free{}, _local{} { }
+		: _live(0), _held(true), _chunks(nullptr), _bump(first), _end(first + bytes), _last(bytes), _free{} { }
 
 	~Pool() {
 		for (auto c = _chunks; c; ) {
@@ -656,36 +653,28 @@ public:
 		}
 	}
 
-	static void* pop(FreeList* lists, std::size_t count, std::size_t n) noexcept {
-		for (std::size_t i = 0; i < count; ++i) {
-			auto& f = lists[i];
+	void* allocate(std::size_t n) {
+		n = round(n);
+		lock();
+		for (auto& f : _free) {
 			if (f.size == n && f.head) {
 				void* p = f.head;
 				f.head = *static_cast<void**>(p);
+				++_live;
+				unlock();
 				return p;
 			}
 		}
-		return nullptr;
-	}
-
-	static void push(FreeList* lists, std::size_t count, void* p, std::size_t n) noexcept {
-		for (std::size_t i = 0; i < count; ++i) {
-			auto& f = lists[i];
-			if (f.size == n || f.size == 0) {
-				f.size = n;
-				*static_cast<void**>(p) = f.head;
-				f.head = p;
-				return;
-			}
-		}
-	}
-
-	// From the newest chunk, or a new one twice the last (or the request's size). Only the map's operations
-	// allocate, so this is never concurrent with itself.
-	void* bump(std::size_t n) {
 		if (static_cast<std::size_t>(_end - _bump) < n) {
+			// A chunk twice the last, or the request's size.
 			std::size_t bytes = std::max(2 * _last, n);
-			auto c = static_cast<Chunk*>(::operator new(header + bytes));
+			Chunk* c;
+			try {
+				c = static_cast<Chunk*>(::operator new(header + bytes));
+			} catch (...) {
+				unlock();
+				throw;
+			}
 			c->next = _chunks;
 			_chunks = c;
 			_bump = reinterpret_cast<char*>(c) + header;
@@ -694,71 +683,42 @@ public:
 		}
 		void* p = _bump;
 		_bump += n;
-		return p;
-	}
-
-	// A control block: frees of other ones may run on another thread.
-	void* allocate(std::size_t n) {
-		n = round(n);
-		lock();
-		void* p = pop(_free, lists, n);
-		if (!p) {
-			try {
-				p = bump(n);
-			} catch (...) {
-				unlock();
-				throw;
-			}
-		}
 		++_live;
 		unlock();
 		return p;
 	}
 
-	// A control block goes on its size's free list; the last one out after the map lets go takes the pool.
-	void deallocate(void* p, std::size_t n) noexcept {
+	// Single objects (control blocks, nodes) go on their size's free list. An array (a bucket array outgrown
+	// by a rehash) stays in its chunk until the pool goes: rehashes double, so that is bounded by the peak.
+	void deallocate(void* p, std::size_t n, bool single) noexcept {
 		n = round(n);
 		lock();
-		push(_free, lists, p, n);
+		if (single) {
+			for (auto& f : _free) {
+				if (f.size == n || f.size == 0) {
+					f.size = n;
+					*static_cast<void**>(p) = f.head;
+					f.head = p;
+					break;
+				}
+			}
+		}
 		const bool dead = --_live == 0 && !_held;
 		unlock();
 		if (dead) {
 			destroy();
 		}
 	}
-
-	// The map's nodes and buckets.
-	void* allocate_local(std::size_t n) {
-		n = round(n);
-		if (void* p = pop(_local, 1, n)) {
-			return p;
-		}
-		return bump(n);
-	}
-
-	// A node goes on its free list. A bucket array outgrown by a rehash stays in its chunk until the pool
-	// goes: rehashes double, so that is bounded by the peak.
-	void deallocate_local(void* p, std::size_t n, bool single) noexcept {
-		if (single) {
-			push(_local, 1, p, round(n));
-		}
-	}
 };
 
 
-// An allocator over a Pool; without one (a container not indexed yet), the global heap. `Local` is the
-// map's own nodes' and buckets' (Pool::allocate_local); the other, its children's control blocks.
-template <typename T, bool Local = false>
+// An allocator over a Pool; without one (a container not indexed yet), the global heap.
+template <typename T>
 struct PoolAllocator {
 	using value_type = T;
 	using propagate_on_container_copy_assignment = std::true_type;
 	using propagate_on_container_move_assignment = std::true_type;
 	using propagate_on_container_swap = std::true_type;
-
-	template <typename U>
-	struct rebind {
-		using other = PoolAllocator<U, Local>;
-	};
 
 	Pool* pool;
 
@@ -766,33 +726,31 @@ struct PoolAllocator {
 
 	explicit PoolAllocator(Pool* p) noexcept : pool(p) { }
 
-	template <typename U, bool L>
-	explicit(L != Local) PoolAllocator(const PoolAllocator<U, L>& o) noexcept : pool(o.pool) { }
+	template <typename U>
+	PoolAllocator(const PoolAllocator<U>& o) noexcept : pool(o.pool) { }
 
 	T* allocate(std::size_t n) {
 		if (pool) {
-			return static_cast<T*>(Local ? pool->allocate_local(n * sizeof(T)) : pool->allocate(n * sizeof(T)));
+			return static_cast<T*>(pool->allocate(n * sizeof(T)));
 		}
 		return std::allocator<T>().allocate(n);
 	}
 
 	void deallocate(T* p, std::size_t n) noexcept {
-		if (!pool) {
-			std::allocator<T>().deallocate(p, n);
-		} else if (Local) {
-			pool->deallocate_local(p, n * sizeof(T), n == 1);
+		if (pool) {
+			pool->deallocate(p, n * sizeof(T), n == 1);
 		} else {
-			pool->deallocate(p, n * sizeof(T));
+			std::allocator<T>().deallocate(p, n);
 		}
 	}
 
 	template <typename U>
-	bool operator==(const PoolAllocator<U, Local>& o) const noexcept {
+	bool operator==(const PoolAllocator<U>& o) const noexcept {
 		return pool == o.pool;
 	}
 
 	template <typename U>
-	bool operator!=(const PoolAllocator<U, Local>& o) const noexcept {
+	bool operator!=(const PoolAllocator<U>& o) const noexcept {
 		return pool != o.pool;
 	}
 };
@@ -824,7 +782,7 @@ struct PoolIndex : Table {
 struct MsgPack::Body {
 	using Entry = std::pair<const std::string_view, std::pair<MsgPack, MsgPack>>;
 	using Table = std::unordered_map<std::string_view, std::pair<MsgPack, MsgPack>, std::hash<std::string_view>,
-		std::equal_to<std::string_view>, msgpack_detail::PoolAllocator<Entry, true>>;
+		std::equal_to<std::string_view>, msgpack_detail::PoolAllocator<Entry>>;
 	using Map = msgpack_detail::PoolIndex<Table>;
 
 	Map map;
