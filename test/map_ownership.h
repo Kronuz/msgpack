@@ -57,7 +57,12 @@ static void ownership_first_block() {
 			CHECK(m.erase("k999") == 1);
 		}
 		CHECK(h.at("v").u64() == 999);
-		h.put("w", 1);
+		for (auto it = h.begin(); it != h.end(); ++it) {
+			*it = "w";   // the rename reaches h's index through the key's parent link, which holds the chain
+		}
+		CHECK(h.find("v") == h.end());
+		CHECK(h.at("w").u64() == 999);
+		h.put("x", 1);
 		CHECK(h.size() == 2);
 	});
 }
@@ -139,6 +144,19 @@ static void ownership_kept() {
 // Rule 4: a store into an empty place inside the source's tree owns nothing it lives in, in a sibling's subtree
 // as anywhere in the chain; a store into an array place is a copy, so the vector's growth moves no link (D2).
 static void ownership_stores() {
+	// A value moved into the place its sibling left, the sibling held past the map: the stored handle only links
+	// the chain it lives in, so the chain goes with the last outside handle.
+	balanced("a value moved into a sibling's emptied place", [&] {
+		MsgPack h;
+		{
+			MsgPack m = MsgPack::unserialize(ownership_wire());
+			h = std::move(m.at("a"));
+			m.at("a") = std::move(m.at("d"));
+			CHECK(m.at("a").at(1).at("e").u64() == 3);
+		}
+		CHECK(h.at("b").u64() == 1);
+	});
+
 	balanced("a store into a sibling's subtree", [&] {
 		MsgPack m = MsgPack::unserialize(MsgPack({ { "a", { { "x", { { "q", 1 } } }, { "y", { { "z", 1 } } } } } }).serialize());
 		MsgPack hz = std::move(m.at("a").at("y").at("z"));
@@ -147,18 +165,24 @@ static void ownership_stores() {
 		CHECK(m.at("a").at("y").at("z").at("q").u64() == 1);
 	});
 
+	// The array is held past its map, so nothing inside it may hold the map's chain.
 	balanced("a store into an array place, then 100 push_backs", [&] {
-		MsgPack m = MsgPack::unserialize(MsgPack({ { "arr", { 1, 2, 3 } }, { "v", { { "q", 1 } } } }).serialize());
-		MsgPack he = std::move(m.at("arr").at(0));
-		m.at("arr").at(0) = std::move(m.at("v"));
-		CHECK(m.at("arr").at(0).at("q").u64() == 1);
-		for (int i = 0; i < 100; ++i) {
-			m.at("arr").push_back(i);
+		MsgPack arr;
+		MsgPack he;
+		{
+			MsgPack m = MsgPack::unserialize(MsgPack({ { "arr", { 1, 2, 3 } }, { "v", { { "q", 1 } } } }).serialize());
+			he = std::move(m.at("arr").at(0));
+			m.at("arr").at(0) = std::move(m.at("v"));
+			CHECK(m.at("arr").at(0).at("q").u64() == 1);
+			for (int i = 0; i < 100; ++i) {
+				m.at("arr").push_back(i);
+			}
+			arr = std::move(m.at("arr"));
 		}
 		CHECK(he.u64() == 1);
-		CHECK(m.at("arr").size() == 103);
-		CHECK(m.at("arr").at(1).u64() == 2);
-		CHECK(m.at("arr").at(102).u64() == 99);
+		CHECK(arr.size() == 103);
+		CHECK(arr.at(1).u64() == 2);
+		CHECK(arr.at(102).u64() == 99);
 	});
 }
 

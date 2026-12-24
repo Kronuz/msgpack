@@ -305,7 +305,14 @@ static void test_failed_reads() {
 // The map ownership rules' paths (test/map_ownership.h), here for the sanitizers: nothing is counted.
 static constexpr bool counted = false;
 template <typename F>
-static void balanced(const char*, F&& f) { f(); }
+static void balanced(const char* what, F&& f) {
+	try {
+		f();
+	} catch (const std::exception& exc) {
+		std::fprintf(stderr, "%s: CHECK failed: threw %s\n", what, exc.what());
+		std::exit(1);
+	}
+}
 static long live_count() { return 0; }
 #include "map_ownership.h"
 

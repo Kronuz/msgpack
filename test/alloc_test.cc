@@ -145,7 +145,12 @@ static std::size_t news(F&& f) {
 template <typename F>
 static void balanced(const char* what, F&& f) {
 	const long before = g_live;
-	f();
+	try {
+		f();
+	} catch (const std::exception& exc) {
+		std::fprintf(stderr, "%s: CHECK failed: threw %s\n", what, exc.what());
+		std::exit(1);
+	}
 	const long after = g_live;
 	std::printf("%s: %ld allocations not freed\n", what, after - before);
 	CHECK(after == before);
