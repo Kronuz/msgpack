@@ -1190,7 +1190,6 @@ inline void MsgPack::Index::erase(iterator it) noexcept {
 		_free(block, i);
 	} else {
 		block->state[i] = Block::KEPT;
-		s.detach();
 	}
 }
 
