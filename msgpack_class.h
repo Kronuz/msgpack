@@ -1185,7 +1185,6 @@ inline void MsgPack::Index::erase(iterator it) noexcept {
 	auto& s = block->slot(i);
 	_remove(block->base + i, s.hash);
 	--chain.count;
-	s.release_stored();
 	if (s.away.fetch_or(Block::KEPT_BIT, std::memory_order_acq_rel) == 0) {
 		_free(block, i);
 	} else {
