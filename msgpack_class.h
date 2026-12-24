@@ -1293,7 +1293,7 @@ inline std::shared_ptr<MsgPack::Body> MsgPack::_store(std::shared_ptr<Body> b) c
 	if (Block* home = b->_home) {
 		auto& s = home->slot(home->slot_of(b.get()));
 		if (b.get() == &s.value ? this == &s.entry.second.second : (this == &s.entry.second.first || this == &s.value._key)) {
-			return std::shared_ptr<Body>(std::shared_ptr<Body>(), b.get());   // its own place: `b`'s count goes
+			return _leave(std::move(b));   // its own place: `b`'s count goes
 		}
 	}
 	if (_owned_by(b)) {
