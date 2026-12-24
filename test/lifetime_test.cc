@@ -302,6 +302,55 @@ static void test_failed_reads() {
 }
 
 
+// The map ownership rules' paths (test/map_ownership.h), here for the sanitizers: nothing is counted.
+static constexpr bool counted = false;
+template <typename F>
+static void balanced(const char*, F&& f) { f(); }
+static long live_count() { return 0; }
+#include "map_ownership.h"
+
+
+// Parts moved out of a map are read and released on another thread while the map's thread changes the map's
+// other entries, and drops its index: a release only counts its slot down, and a KEPT slot's last release
+// pushes it onto the map's reclaim list, which the map's thread drains (docs/mechanisms/map-blocks.md, rule 9).
+static void test_parts_released_on_another_thread() {
+	for (bool erase_parts : { false, true }) {
+		MsgPack m = MsgPack::unserialize(MsgPack({ { "base", 0 } }).serialize());
+		for (int round = 0; round < 50; ++round) {
+			for (int i = 0; i < 8; ++i) {
+				m["p" + std::to_string(i)] = MsgPack({ { "x", i } });
+			}
+			for (int i = 0; i < 8; ++i) {
+				m["c" + std::to_string(i)] = i;   // after the parts: their erases move no part's entry
+			}
+			std::vector<MsgPack> parts;
+			for (int i = 0; i < 8; ++i) {
+				parts.push_back(std::move(m["p" + std::to_string(i)]));
+			}
+			if (erase_parts) {
+				for (int i = 0; i < 8; ++i) {
+					CHECK(m.erase("p" + std::to_string(i)) == 1);
+				}
+			}
+			std::thread t([parts = std::move(parts)]() mutable {
+				for (std::size_t i = 0; i < parts.size(); ++i) {
+					CHECK(parts[i].at("x").u64() == i);
+				}
+				parts.clear();
+			});
+			for (int i = 0; i < 200; ++i) {
+				const auto key = "c" + std::to_string((i + 4) % 8);
+				CHECK(m.erase(key) == 1);
+				m[key] = i;
+			}
+			t.join();
+			m = MsgPack::unserialize(MsgPack({ { "base", 0 } }).serialize());   // drops the index
+		}
+		CHECK(m.at("base").u64() == 0);
+	}
+}
+
+
 // Values made on one thread are read and released on others.
 static void test_threads() {
 	std::vector<std::string> wires;
@@ -353,6 +402,8 @@ int main() {
 	test_growth_after_unserialize();
 	test_failed_reads();
 	test_threads();
+	map_ownership();
+	test_parts_released_on_another_thread();
 	std::printf("msgpack lifetime OK\n");
 	return 0;
 }

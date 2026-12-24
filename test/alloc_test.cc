@@ -29,6 +29,8 @@ static std::atomic<std::size_t> g_allocations{0};
 static std::atomic<std::size_t> g_bytes{0};
 static std::atomic<std::size_t> g_news{0};   // operator new calls alone: bodies, hash nodes, blocks
 static std::atomic<long> g_live{0};          // allocations not freed yet
+static std::atomic<long> g_live_news{0};     // of them, operator new's: a zone's chunks grow with its writes
+static std::atomic<long> g_fail_in{-1};      // operator new throws when this many more calls are made
 
 static void* counted_malloc(std::size_t n) {
 	++g_allocations;
@@ -67,18 +69,29 @@ static void counted_free(void* p) {
 }
 
 void* operator new(std::size_t n) {
+	if (g_fail_in.load() >= 0 && g_fail_in.fetch_sub(1) == 0) {
+		throw std::bad_alloc();
+	}
 	++g_allocations;
 	++g_news;
 	g_bytes += n;
 	if (void* p = std::malloc(n ? n : 1)) {
 		++g_live;
+		++g_live_news;
 		return p;
 	}
 	throw std::bad_alloc();
 }
 
-void operator delete(void* p) noexcept { counted_free(p); }
-void operator delete(void* p, std::size_t) noexcept { counted_free(p); }
+static void counted_delete(void* p) noexcept {
+	if (p) {
+		--g_live_news;
+	}
+	counted_free(p);
+}
+
+void operator delete(void* p) noexcept { counted_delete(p); }
+void operator delete(void* p, std::size_t) noexcept { counted_delete(p); }
 
 // msgpack::zone allocates with ::malloc and frees with ::free: count those calls too.
 #define malloc(size) counted_malloc(size)
@@ -310,6 +323,62 @@ static void map_blocks() {
 }
 
 
+static constexpr bool counted = true;
+static long live_count() { return g_live_news; }   // a map's zone keeps what its writes copied in, as an arena
+#include "map_ownership.h"
+
+
+// What the ownership rules cost (docs/mechanisms/map-blocks.md): a handle moved out of a map makes its control
+// block, one allocation, and a move back into its place frees it; an array that lives in a block makes its
+// anchor on its first search.
+static void ownership_costs() {
+	balanced("the cost of a move out and back", [&] {
+		MsgPack m = MsgPack::unserialize(nested_wire(1, 3));
+		CHECK(m.at("a").at("b").u64() == 1);
+		std::vector<MsgPack> held;
+		held.reserve(1);
+		CHECK(news([&] { held.emplace_back(std::move(m.at("a"))); }) == 1);
+		const long live = g_live;
+		m.at("a") = std::move(held[0]);
+		CHECK(g_live == live - 1);
+		CHECK(m.at("a").at("c").u64() == 2);
+	});
+
+	balanced("the cost of an array in a block", [&] {
+		MsgPack m = MsgPack::unserialize(nested_wire(1, 3));
+		CHECK(m.at("a").at("b").u64() == 1);
+		MsgPack own = MsgPack::unserialize(MsgPack({ 1, { { "e", 3 } } }).serialize());
+		const std::size_t own_search = news([&] { CHECK(own.at(1).size() == 1); });
+		const std::size_t block_search = news([&] { CHECK(m.at("d").at(1).size() == 1); });
+		std::printf("an array's first search: %zu allocations in a block, %zu of its own\n", block_search, own_search);
+		CHECK(block_search == own_search + 1);   // the anchor
+	});
+}
+
+
+// Rule 11: a move out whose control block cannot be allocated (the move is noexcept) holds the chain as an
+// alias, and its slot keeps a count nothing gives back: erased, the slot is never reused while the block lives.
+static void ownership_out_of_memory() {
+	balanced("a move out whose control block cannot be allocated", [&] {
+		MsgPack m = MsgPack::unserialize(keys_wire(9));
+		CHECK(m.at("k3").u64() == 3);
+		g_fail_in = 0;
+		MsgPack h(std::move(m.at("k3")));
+		const bool failed = g_fail_in.exchange(-1) < 0;
+		CHECK(failed);
+		CHECK(h.u64() == 3);
+		CHECK(m.erase("k3") == 1);
+		for (std::size_t i = 0; i < 4; ++i) {
+			m.put("k3", 30 + i);   // the free slots, never h's
+			m.put(std::string("n") + std::to_string(i), i);
+		}
+		CHECK(h.u64() == 3);
+		CHECK(m.at("k3").u64() == 33);
+		CHECK(m.size() == 13);
+	});
+}
+
+
 // A record of 0.5 KB: 15 keys, nested maps and arrays.
 static std::string record_wire() {
 	MsgPack doc = {
@@ -328,6 +397,7 @@ int main() {
 	const std::string wire = record_wire();
 
 	{ MsgPackOld warm = MsgPackOld::unserialize(wire); MsgPack warm2 = MsgPack::unserialize(wire); }
+	(void)MsgPack::undefined();   // a static, made on the first `operator[]` of a missing key
 
 	// unserialize: one zone, not two (the second zone is an operator new and an 8 KB chunk), and the root
 	// object in the zone, not in an allocation of its own
@@ -363,6 +433,9 @@ int main() {
 	CHECK(old_doc.to_string(2) == new_doc.to_string(2));
 
 	map_blocks();
+	map_ownership();
+	ownership_costs();
+	ownership_out_of_memory();
 
 	std::printf("msgpack allocations OK\n");
 	return 0;
