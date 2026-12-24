@@ -1271,7 +1271,7 @@ inline std::shared_ptr<MsgPack::Body> MsgPack::_leave(std::shared_ptr<Body> b) n
 	}
 	Block* home = b->_home;
 	const auto i = home->slot_of(b.get());
-	auto head = home->head->weak_from_this().lock();
+	auto head = home->weak_from_this().lock();
 	home->slot(i).away.fetch_add(1, std::memory_order_relaxed);
 	try {
 		return std::shared_ptr<Body>(b.get(), Away{head, home, i});
