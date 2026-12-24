@@ -1,4 +1,4 @@
-// Map-ownership bake-off (docs/design/map-ownership.md): an indexing-shaped walk over C-logs-like and
+// Map blocks against main (docs/mechanisms/map-blocks.md, "Proof"): an indexing-shaped walk over C-logs-like and
 // C-wiki-like documents. Each document is decoded, every map and array is iterated and every value read
 // (Xapiand's index_item walk), the document's map takes 5 (logs) or 2 (wiki) puts (indexing-allocations D2:
 // 5 and 2 puts per C-logs document land on indexed maps), and everything is dropped.
