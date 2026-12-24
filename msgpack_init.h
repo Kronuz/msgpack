@@ -57,7 +57,9 @@ inline MsgPack* MsgPack::_init_map(size_t pos) {
 		_body->_hold.reset(pool);
 	}
 	if (_body->map.get_allocator().pool) {
-		_body->map.reserve(_body->_capacity);
+		// A power-of-two bucket count (at least 4) lets libc++ mask a hash instead of dividing it, and its
+		// growth keeps doubling; other libraries take the next prime as reserve would.
+		_body->map.rehash(std::bit_ceil(std::max<size_t>(4, _body->_capacity)));
 	}
 	auto pend = &_body->_obj->via.map.ptr[_body->_obj->via.map.size];
 	auto first = &_body->_obj->via.map.ptr[pos];
