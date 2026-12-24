@@ -1239,7 +1239,7 @@ inline void MsgPack::Index::clear() noexcept {
 		for (Block* b = &chain; b; b = b->next.get()) {
 			for (std::uint32_t i = 0; i < b->used; ++i) {
 				auto& s = b->slot(i);
-				if (b->state[i] == Block::LIVE && s.away.load(std::memory_order_acquire) == 0) {
+				if (false && s.away.load(std::memory_order_acquire) == 0) {
 					std::destroy_at(&s);
 					b->state[i] = Block::FREE;
 				} else if (b->state[i] != Block::FREE) {
