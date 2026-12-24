@@ -1,6 +1,6 @@
 # Map ownership: the block model or main's ownership over a pool
 
-Status: bake-off for the lead's decision; the CPU row waits on its strict jobs (quest msgpack-map-blocks, Decisions 2026-12-23). Both candidates meet
+Status: bake-off for the lead's decision (quest msgpack-map-blocks, Decisions 2026-12-23); (b)'s cost step is in Results. Both candidates meet
 Xapiand's design D2 goal (indexing-allocations.md: a map's index about 4 / 3 allocations per C-logs / C-wiki
 document instead of 40.0 / 30.1) and pass every probe. **Recommendation: (b).** It gets the same allocation
 count with 1 new ownership rule instead of 11, keeps main's thread contract with no new hazard, and changes about 500
@@ -45,7 +45,7 @@ added 8 bytes to `Body`); their jobs are named too.
 |---|---|---|---|
 | Walk allocations per document, C-logs / C-wiki (index part) | 65 (62) / 41 (38) | 11 (8) / 6 (3) | 10 (7) / 6 (3) |
 | Bytes held per document, batch of 1,000 held, C-logs / C-wiki | 11,424 / 6,792 | 23,280 / 13,792 | 28,800 / 17,248 |
-| ns per document, `quiet strict`, min of 9 rounds of 20,000, C-logs / C-wiki | pending 261223-175136-a35bcd | pending 261223-175130-35d323 | pending 261223-175133-db9078 |
+| ns per document, `quiet strict`, median of 9 rounds of 20,000, C-logs / C-wiki | 10,124 / 4,645 (261223-175136-a35bcd) | 4,823 / 3,175 (261223-175130-35d323) | 7,018 / 4,951 (261223-175133-db9078); 6,441 / 4,000 after the cost step (below) |
 | Churn loops' live bytes (lent, held-at-erase; 1k = 30k iterations) | 1,264 flat | 5,144 flat | 5,952 flat |
 | D3 key-into-value churn, live bytes 1k = 4k | 1,920 flat | 5,800 flat | 6,640 flat |
 | A1 counting test (1, 8, 9, 1,000 keys; puts chain 1, 1, 2, 7) | fails (3k + 1) | passes | passes |
@@ -57,6 +57,50 @@ added 8 bytes to `Body`); their jobs are named too.
 | Jobs | counts 261223-175115-31bc73 | probes 261223-175100-5b2034, counts 261223-175108-f7957b | probes 261223-175104-08d65e, counts 261223-175111-c83200 |
 
 The (b) variant with an exact first chunk (`MSGPACK_POOL_MIN_KEYS=1`, job 261223-175121-a57e5d): 10 (7) / 7 (4) allocations, 20,000 / 12,576 bytes held per document.
+
+### (b)'s cost step
+
+The lead's CPU read (quest Decisions, 2026-12-23): (b) at 5d349e5 walked a document 46% / 56% slower than (a)
+on C-logs / C-wiki. One cost step for (b), main's ownership kept: bar (b) within 10% of (a) on both corpora,
+five experiments, stop at the third loser in a row. Machine: i9-9980HK (x86_64, Coffee Lake), macOS libc++.
+
+Profile at 5d349e5 (`sample` of the walk, self samples, share of the walk): the index's `find` 11.9% / 9.3%,
+its insert, node free and rehash 11.5% / 11.7% (libc++ divides each hash by a prime bucket count, a 64-bit
+`div`; the walk looks a key up about four times), `Pool::allocate` and `deallocate` 10.3% / 11.1% (a locked
+`xchg` each), malloc 16.6% / 15.9% (decode zones, the ~5 KB chunks, and make_shared bodies past the nano
+size), `~Body` 3.9%, `allocate_shared` 3.7% (C-logs). (a) on C-logs: its `Slot` constructor 9.4%, its own
+power-of-two index 5.5%, `release_weak` 4.6%, malloc 21.3%.
+
+Each change on quest/xapiand/msgpack-map-blocks-b, timed by one strict job that builds the change, its
+predecessor, (a) at 232bbbb and main at e0a5603 from the same harness and runs them interleaved, 3 passes of
+9 rounds of 20,000 documents. ns per document, median of the passes' medians, C-logs / C-wiki:
+
+| Change | Commit | Job | (b) | its predecessor | (a) | main | Verdict |
+|---|---|---|---|---|---|---|---|
+| 1. A power-of-two bucket count (at least 4) at the first fill: libc++ masks instead of dividing | 5218115 | 261223-194200-821956 | 6,842 / 4,612 | 8,227 / 5,102 | 4,912 / 3,262 | 9,185 / 5,410 | -17% / -10% |
+| 2. One lookup per new key (`try_emplace`, bodies made only for a new key) | 5bfc8cb | 261223-194513-741d4e | 5,667 / 3,785 | 5,834 / 3,884 | 4,331 / 2,681 | 8,682 / 5,123 | -2.9% / -2.5% |
+| 3. Nodes and buckets without the lock (control blocks keep it) | 377a164 | 261223-195431-9eed73 | 6,358 / 4,247 | 6,305 / 4,372 | 4,168 / 3,139 | 8,927 / 5,376 | +0.8% / -2.9%, in the spread: loser, reverted at d742bf3 |
+| 4. Body's five flags together: 248 to 232 bytes, make_shared bodies back in nano's 256 | 2933252 | 261223-200225-f0e3fb | 6,133 / 4,051 | 6,469 / 4,259 | 4,273 / 3,248 | 7,890 / 5,725 | -5.2% / -4.9% |
+| 5. The index holds its pool (`PoolIndex`), `PoolHold` goes: Body 224, main's size | 79c5340 | 261223-203907-c4c225 | 6,035 / 4,117 | 6,163 / 4,079 | 4,017 / 2,826 | 7,979 / 5,494 | -2.1% / +0.9%: loser on CPU, kept for 4.7% less held |
+
+Final head d742bf3 (1, 2, 4, 5), job 261223-204447-b16ed0, 5 passes: (b) 6,441 / 4,000, (b) at 5d349e5
+8,097 / 4,528, (a) 4,929 / 3,178, main 9,290 / 5,012. (b) is 20% / 12% faster than at 5d349e5 and 1.44x /
+1.25x faster than main, and still 31% / 26% slower than (a): **the bar (within 10% of (a)) is not met**; the
+step stopped at its budget of five experiments (losers: 3 and 5, not in a row). Held per document 26,168 / 15,688
+bytes (from 28,800 / 17,248); allocations 10 / 6 unchanged; probes 261223-204448-d0a257, full suite
+261223-204449-1674b3.
+
+Where the rest goes. Per new key, main's ownership costs (b) about 18 atomic read-modify-writes: building the
+two bodies takes the zone twice, the parent's weak count twice and the key once, with a pool lock for each body
+and for the node; dropping them gives each back, plus the two shared counts. (a) takes the zone and the parent
+link (its block's control block) for each body, about 8. At 18-20 cycles a locked instruction on this core, the
+10 extra over C-logs' 18 keys are about 1 us of its gap; libc++'s node-based table against (a)'s flat index is
+most of the rest (lookups, inserts and frees 1.7 us against 0.6 us per C-logs document in a light-hold profile of
+change 4, which runs about twice the strict times). Neither goes without changing main's ownership (a body's own
+control block, a weak parent, a value owning its key) or replacing `std::unordered_map`; this step does neither.
+
+Notes: change 1 helps libc++ only (libstdc++ always takes a prime count, so Linux keeps the division); change 4's
+packing would also take main's and (a)'s Body from 224 to 208 bytes, where no size class changes.
 
 ### Ownership rules
 
