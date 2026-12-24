@@ -33,7 +33,7 @@ holds the first one, which owns the rest through `next`.
 |---|---|---|
 | map body to its first block, a block to the next | owning `shared_ptr` | the map owns its index |
 | a handle in its own place: the entry's key and value handles, a value body's `_key` | an alias with no owner (`use_count() == 0`) | a link inside the block owning the block is a cycle |
-| a handle out of its own place (`Away`, its own control block) | outside the chain's tree: holds the chain (`hold`); inside it: a `weak_ptr` to the chain (`link`) | it counts its slot's `away` once; inside the tree it owns nothing it lives in |
+| a handle out of its own place (`Away`, its own control block) | holds the chain's first block (`hold`) | it counts its slot's `away` once; a store where it would own the place it lives in copies instead (rule 4) |
 | a child's `_parent`, for a map in a block | an alias of the chain the map lives in | it locks while the map is indexed; a dropped index cuts it |
 | an element's `_parent`, for an array in a block | the array's anchor (`Body::_anchor`, a control block of its own) | an element leaves without a trace (a vector moves elements), so its link expires with the array |
 | a child's `_parent`, for a parent of its own (a root, an element) | a `weak_ptr` from the parent's own control block | as for any body |
@@ -51,8 +51,8 @@ fails the named test.
 | 1 | A handle in its own place is an alias that owns nothing. | decode and `_init_map` make the slot's handles; a move back into the handle's own place takes the alias back and frees its `Away` (`_store`) | "a value moved out and back into its place", "std::swap of two entries, and back" (balanced); "the cost of a move out and back" | `own-place-owns` |
 | 2 | Only a chain's first block is held from outside. | a move out holds `home->head` (`_leave`); a child's parent link is an alias of the head (`_link`) | "a value of a later block moved out, erased, and its map dropped" (its key renamed after the map goes reaches its index) | `holds-own-block` |
 | 3 | Each `Away` counts its slot's atomic `away` once; a move out makes one that holds the chain, one allocation. | `MsgPack(MsgPack&&)` from a block body (`_leave`); the `Away` deleter counts down (`Block::release`) | "a value held at its erase, its key put again" (values); "the cost of a move out and back" (one allocation) | `erase-ignores-away` |
-| 4 | A store into an empty place follows the place: its own place takes back the alias; a place in a block the source's chain owns gets an `Away` that only links; an array place gets a copy; anywhere else a holding `Away`. | `operator=(MsgPack&&)` into an empty handle (`_store`, `_place_in`) | "a value moved into a sibling's emptied place", "a store into an array place, then 100 push_backs" (each held past its map: balanced); "a store into a sibling's subtree", "std::swap of two entries, and back" | `map-store-holds`, `array-store-links` |
-| 5 | A store whose `Away` is the chain's last owner keeps holding it. | `_store` into a place inside the chain's tree, the source already moved out | none: the cycle is the limit below, as with a `shared_ptr` cycle | none |
+| 4 | A store into an empty place never makes an ownership cycle: its own place takes back the alias; a place the stored body owns, through its tree and the chains its handles hold, gets a deep copy that keeps the body's position; anywhere else the place holds the body (a block body by `_leave`'s `Away`). | `operator=(MsgPack&&)` into an empty handle (`_store`, `_owned_by`) | "a value moved into a sibling's emptied place", "a store into a sibling's subtree, its parts held past the map", "a body stored into its own subtree", "a root stored into its own subtree", "a swap whose second store would close a cycle of two chains", "a root holding the map's chain, stored into the map", "a store into an array place, then 100 push_backs" (values; balanced) | `inside-holds`, `walk-skips-holds`, `root-skips-walk` |
+| 5 | Every handle out of its own place owns what it reaches: no alias that owns nothing survives a store. | `_leave`, `_store`'s copy | R1's escapes ("a store inside the tree, its nested chain moved out", "... through a root of its own moved out", "... through an array element moved out"), "the model's seed 16" (each part read after its map goes); "the cost of a store inside its tree" (a copy: 2 allocations); the random model's 200 seeds | `inside-links` |
 | 6 | An index dropped while a block of it is held destroys the LIVE slots with `away` 0 and cuts the parent links of the slots it keeps. | the map body destroyed, `clear`, `_deinitialize`, `drop_children` (`Index::clear`) | "an index dropped while a block is held", "a view's index dropped while a block is held" (frees at the erase; the view's write stops at its own subtree, copying nothing) | `drop-keeps-live`, `drop-keeps-parents` |
 | 7 | An array in a block links its elements to an anchor that expires with the array. | `_init_array` of an array whose body is in a block | "a view's element written through its array's anchor", "a view's element held after its array is erased" (its write copies nothing); "the cost of an array in a block" (one anchor) | `no-anchor` |
 | 8 | Erase releases what the slot's three places hold besides their own bodies' aliases, before testing `away`. | `Index::erase` (`Slot::release_stored`) | "churn of a key stored in its own value's place" (live count flat) | `erase-keeps-stored` |
@@ -92,7 +92,10 @@ allocates once on its first search; k puts into a new map allocate the chain's b
 nested map changed after a search; a nested key renamed; erase and put again reuse the slot; handles moved out;
 the costs of the rules (one `Away` per move out, one anchor per array in a block); and every scenario frees what
 it allocated. The ownership rules' paths (above) run there counted and in `test/lifetime_test.cc`
-(`msgpack_lifetime`, under AddressSanitizer and ThreadSanitizer in CI).
+(`msgpack_lifetime`, under AddressSanitizer and ThreadSanitizer in CI). Both run the correctness re-review's
+random model for 200 seeds (moves, swaps, stores, erases, puts, renames, copies, scalar assignments and drops over a
+nested map and a pool of parts): each part reads the same after the root goes, and each seed frees what it
+allocated (counted in `msgpack_alloc`, LeakSanitizer in CI's Linux ASan job).
 
 `test/map_blocks/run.sh` compares a checkout with main (msgpack:38e58a0): `main` runs the correctness review's
 lifetime probe under ASan+UBSan (each case's exit equal to main's) and a 40-seed trace of random map operations
@@ -103,12 +106,18 @@ lifetime probe under ASan+UBSan (each case's exit equal to main's) and a 40-seed
 
 - A handle moved out of a map leaves its place in the index empty: reading that entry through the map is not
   supported (most operations dereference it). Moving the handle back into that place restores the entry.
-- A body stored inside its own subtree counts its own slot, so the slot stays until its block goes. When the
-  store's handle is the chain's last owner it keeps holding it (rule 5): a cycle, as a `shared_ptr` tree stored
-  into itself is on main.
+- A store into a place the stored body owns is a deep copy (rule 4): from then on the place's value and the source
+  are separate. It copies the body's bytes, as `MsgPack(const MsgPack&)` does, so what was stored into the
+  source's emptied places (which serialize does not see, as on main) is not in it. Main stores the body itself,
+  and makes a cycle when the place is in the body's own subtree.
+- A map's growth (`_update_map`) repoints its slots' own bodies wherever their handles are; a body stored into one
+  of its places keeps its own object. After a swap across two maps the swapped-in handle reads its own body, where
+  main repoints the handle in the place and leaves that body on the old entries (N5).
+- A stored body keeps its own position and key (main's N6): at its place, `find`'s iterator, a rename through it
+  and a put over the key use them. A copy keeps the source's position.
 - A LIVE slot whose moved-out handle is gone keeps its bodies until the entry is erased.
 - Erasing a moved-out entry, or an entry before one, writes that part's object pointer (rule 10, or the entry
   that moved): the part must not be in use on another thread while its map erases there. Main cannot erase there
   at all (its erase dereferences the moved-out handle).
-- Each store into an empty place outside its own place walks the source chain's tree (`_place_in`), with two
-  temporary vectors.
+- Each store into an empty place outside its own place walks what the stored body owns (`_owned_by`), with two
+  temporary vectors: the source's chain for a block body, else its own tree.

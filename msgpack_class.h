@@ -61,12 +61,12 @@ class MsgPack {
 
 	// A body in a block, out of its own place (docs/mechanisms/map-blocks.md, "Ownership").
 	struct Away;
-	enum class Place { OUTSIDE, MAP, ARRAY };
-	// The handle `b` becomes outside its chain's tree: it holds the chain and counts the slot.
+	// The handle `b` becomes out of its own place: it holds the chain and counts the slot.
 	static std::shared_ptr<Body> _leave(std::shared_ptr<Body> b) noexcept;
-	// The handle `b` becomes in this empty place: its own place's alias, a count, a copy or `_leave`'s.
+	// The handle `b` becomes in this empty place: its own place's alias, a copy where `b` owns the place, or held.
 	std::shared_ptr<Body> _store(std::shared_ptr<Body> b) const;
-	Place _place_in(Block* head) const;
+	// Whether `b` owns this place: through its tree and the chains the handles in it hold.
+	bool _owned_by(const std::shared_ptr<Body>& b) const;
 	// A child's parent link to `b`: the chain's first block for a body in a block, else `b`.
 	static std::shared_ptr<Body> _link(const std::shared_ptr<Body>& b) noexcept;
 
@@ -970,17 +970,15 @@ struct MsgPack::Block : std::enable_shared_from_this<Block> {
 };
 
 
-// The control block of a handle to a body in a block, out of its own place: it counts the slot's `away`. Outside
-// the chain's tree it holds the chain's first block (`hold`); inside it, it only links to it, so it owns nothing
-// it lives in.
+// The control block of a handle to a body in a block, out of its own place: it holds the chain's first block and
+// counts the slot's `away` once.
 struct MsgPack::Away {
 	std::shared_ptr<Block> hold;
-	std::weak_ptr<Block> link;
 	Block* block;
 	std::uint32_t i;
 
 	void operator()(Body*) noexcept {
-		if (auto head = hold ? std::move(hold) : link.lock()) {
+		if (auto head = std::move(hold)) {
 			block->release(i);
 		}
 	}
@@ -1268,21 +1266,15 @@ inline std::shared_ptr<MsgPack::Body> MsgPack::_leave(std::shared_ptr<Body> b) n
 	if (!b || !b->_home) {
 		return b;
 	}
-	if (auto away = std::get_deleter<Away>(b)) {
-		if (!away->hold) {
-			away->hold = away->link.lock();
-		}
-		return b;
-	}
 	if (b.use_count() != 0) {
-		return b;   // it owns the chain already
+		return b;   // it holds the chain already: an `Away`, or `catch`'s alias
 	}
 	Block* home = b->_home;
 	const auto i = home->slot_of(b.get());
 	auto head = home->head->weak_from_this().lock();
 	home->slot(i).away.fetch_add(1, std::memory_order_relaxed);
 	try {
-		return std::shared_ptr<Body>(b.get(), Away{head, head, home, i});
+		return std::shared_ptr<Body>(b.get(), Away{head, home, i});
 	} catch (...) {
 		// No control block (the failed constructor ran the deleter): an alias that holds the chain, and a
 		// count nothing gives back, so the slot stays until its block goes.
@@ -1292,66 +1284,60 @@ inline std::shared_ptr<MsgPack::Body> MsgPack::_leave(std::shared_ptr<Body> b) n
 }
 
 
-// A store into this empty place of a block body `b`, by where the place is in the tree its chain owns.
+// A store into this empty place: `b`'s own place takes back its alias; a place `b` owns gets a copy, so no store
+// makes an ownership cycle; anywhere else the place holds `b` (a block body by `_leave`).
 inline std::shared_ptr<MsgPack::Body> MsgPack::_store(std::shared_ptr<Body> b) const {
-	if (!b || !b->_home) {
+	if (!b) {
 		return b;
 	}
-	Block* home = b->_home;
-	const auto i = home->slot_of(b.get());
-	auto& s = home->slot(i);
-	if (b.get() == &s.value ? this == &s.entry.second.second : (this == &s.entry.second.first || this == &s.value._key)) {
-		return std::shared_ptr<Body>(std::shared_ptr<Body>(), b.get());   // its own place: `b`'s count goes
-	}
-	switch (_place_in(home->head)) {
-		case Place::OUTSIDE:
-			return _leave(std::move(b));
-		case Place::ARRAY:
-			return std::make_shared<Body>(*b->_obj);   // a vector moves its elements: a copy, never a link
-		case Place::MAP:
-			break;
-	}
-	if (auto away = std::get_deleter<Away>(b)) {
-		if (away->hold.use_count() > 1) {
-			away->hold.reset();   // the chain's last owner stays one: a cycle, as main's (R7)
+	if (Block* home = b->_home) {
+		auto& s = home->slot(home->slot_of(b.get()));
+		if (b.get() == &s.value ? this == &s.entry.second.second : (this == &s.entry.second.first || this == &s.value._key)) {
+			return std::shared_ptr<Body>(std::shared_ptr<Body>(), b.get());   // its own place: `b`'s count goes
 		}
-		return b;
 	}
-	std::weak_ptr<Block> link = home->head->weak_from_this();
-	s.away.fetch_add(1, std::memory_order_relaxed);
-	return std::shared_ptr<Body>(b.get(), Away{nullptr, std::move(link), home, i});   // a throw gives the count back
+	if (_owned_by(b)) {
+		auto copy = std::make_shared<Body>(*b->_obj);   // a deep copy: `b`'s count goes with `b`
+		copy->_pos = b->_pos;   // the source's position, as a stored body keeps its own (N6)
+		return copy;
+	}
+	return _leave(std::move(b));
 }
 
 
-// Where this place is in the tree the chain `head` owns, through its slots and what their handles hold.
-inline MsgPack::Place MsgPack::_place_in(Block* head) const {
+// Walks what `b` owns: a block body owns its whole chain, a body its elements and its map's chain, a chain its
+// slots' bodies and what their places hold; a handle out of its place holds its chain.
+inline bool MsgPack::_owned_by(const std::shared_ptr<Body>& b) const {
 	const auto at = reinterpret_cast<const unsigned char*>(this);
-	std::vector<Block*> chains{head};
+	std::vector<const Block*> chains;
 	std::vector<const Body*> bodies;
 	auto owned = [&](const MsgPack& h) {
-		if (!h._body) {
-			return;
+		if (!h._body || !h._body.use_count()) {
+			return;   // empty, or an alias in its own place: its slot is walked
 		}
-		if (auto away = std::get_deleter<Away>(h._body)) {
-			if (away->hold) {
-				chains.push_back(away->hold.get());
-			}
-		} else if (h._body.use_count()) {
-			if (h._body->_home) {
-				chains.push_back(h._body->_home->head);
-			} else {
-				bodies.push_back(h._body.get());
-			}
+		if (h._body->_home) {
+			chains.push_back(h._body->_home->head);
+		} else {
+			bodies.push_back(h._body.get());
 		}
 	};
+	if (b->_home) {
+		chains.push_back(b->_home->head);
+	} else {
+		bodies.push_back(b.get());
+	}
 	for (std::size_t seen = 0;;) {
 		if (!bodies.empty()) {
 			const Body* body = bodies.back();
 			bodies.pop_back();
 			const auto* items = reinterpret_cast<const unsigned char*>(body->array.data());
 			if (at >= items && at < items + body->array.size() * sizeof(MsgPack)) {
-				return Place::ARRAY;
+				return true;
 			}
+			if (this == &body->_key) {
+				return true;
+			}
+			owned(body->_key);
 			for (const auto& item : body->array) {
 				owned(item);
 			}
@@ -1361,24 +1347,23 @@ inline MsgPack::Place MsgPack::_place_in(Block* head) const {
 			continue;
 		}
 		if (seen == chains.size()) {
-			return Place::OUTSIDE;
+			return false;
 		}
-		Block* chain = chains[seen++];
+		const Block* chain = chains[seen++];
 		if (std::find(chains.begin(), chains.begin() + (seen - 1), chain) != chains.begin() + (seen - 1)) {
 			continue;
 		}
-		for (Block* b = chain; b; b = b->next.get()) {
-			if (at >= b->raw && at < b->raw + b->cap * sizeof(Block::Slot)) {
-				return Place::MAP;
+		for (const Block* blk = chain; blk; blk = blk->next.get()) {
+			if (at >= blk->raw && at < blk->raw + blk->cap * sizeof(Block::Slot)) {
+				return true;
 			}
-			for (std::uint32_t i = 0; i < b->used; ++i) {
-				if (b->state[i] != Block::FREE) {
-					auto& s = b->slot(i);
+			for (std::uint32_t i = 0; i < blk->used; ++i) {
+				if (blk->state[i] != Block::FREE) {
+					auto& s = const_cast<Block*>(blk)->slot(i);
 					bodies.push_back(&s.key);
 					bodies.push_back(&s.value);
 					owned(s.entry.second.first);
 					owned(s.entry.second.second);
-					owned(s.value._key);
 				}
 			}
 		}
