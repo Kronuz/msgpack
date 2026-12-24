@@ -1316,7 +1316,6 @@ inline bool MsgPack::_owned_by(const std::shared_ptr<Body>& b) const {
 			return;   // empty, or an alias in its own place: its slot is walked
 		}
 		if (h._body->_home) {
-			chains.push_back(h._body->_home->head);
 		} else {
 			bodies.push_back(h._body.get());
 		}
