@@ -1243,8 +1243,6 @@ inline void MsgPack::Index::clear() noexcept {
 					std::destroy_at(&s);
 					b->state[i] = Block::FREE;
 				} else if (b->state[i] != Block::FREE) {
-					s.key._parent.reset();
-					s.value._parent.reset();
 				}
 			}
 		}
