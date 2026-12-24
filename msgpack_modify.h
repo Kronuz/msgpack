@@ -166,11 +166,11 @@ inline std::pair<size_t, MsgPack::iterator> MsgPack::_erase(std::string_view key
 
 			auto pos_ = it.value()._pos;   // the slot's body, also when its handle moved out
 			assert(pos_ < _body->_obj->via.map.size);
+			// Erase from the index first: a body held outside takes its object before the entries move.
+			_body->map.erase(it);
 			auto p = &_body->_obj->via.map.ptr[pos_];
 			std::memmove(p, p + 1, (_body->_obj->via.map.size - pos_ - 1) * sizeof(msgpack::object_kv));
 			--_body->_obj->via.map.size;
-			// Erase from map:
-			_body->map.erase(it);
 			_update_map(pos_);
 
 			auto next = _body->map.find(std::string_view(p->key.via.str.ptr, p->key.via.str.size));

@@ -833,6 +833,16 @@ struct MsgPack::Block : std::enable_shared_from_this<Block> {
 				}
 			}
 		}
+
+		// Erased while held: the bodies keep their objects in headers of their own, since the map's entries move
+		// over the erased one, and lose their parent links, as a dropped index's kept slots do.
+		void detach() noexcept {
+			for (Body* b : {&key, &value}) {
+				b->_root = *b->_obj;
+				b->_obj = &b->_root;
+				b->_parent.reset();
+			}
+		}
 	};
 
 	enum State : unsigned char { FREE, LIVE, KEPT };   // KEPT: erased while a handle reaches it
@@ -884,7 +894,6 @@ struct MsgPack::Block : std::enable_shared_from_this<Block> {
 	std::size_t count = 0;      // live keys
 	std::size_t free_count = 0;
 	std::uint32_t free_head = 0;   // a free slot's number + 1; its storage holds the next one's
-	std::atomic<bool> orphaned{false};       // the index dropped: nothing reclaims
 	std::atomic<std::uint32_t> reclaim{0};   // KEPT slots released to 0: number + 1, linked by reclaim_next
 
 	static std::size_t table_size(std::size_t keys) noexcept {
@@ -939,10 +948,11 @@ struct MsgPack::Block : std::enable_shared_from_this<Block> {
 		return static_cast<std::uint32_t>((reinterpret_cast<const unsigned char*>(b) - raw) / sizeof(Slot));
 	}
 
-	// An Away handle to a body of slot i went (the chain's first block is alive).
+	// An Away handle to a body of slot i went (the chain's first block is alive). A dropped index never drains
+	// the list, so a release after it only links the slot there.
 	void release(std::uint32_t i) noexcept {
 		auto& s = slot(i);
-		if (s.away.fetch_sub(1, std::memory_order_acq_rel) == (KEPT_BIT | 1) && !head->orphaned.load(std::memory_order_acquire)) {
+		if (s.away.fetch_sub(1, std::memory_order_acq_rel) == (KEPT_BIT | 1)) {
 			auto& list = head->reclaim;
 			s.reclaim_next = list.load(std::memory_order_relaxed);
 			while (!list.compare_exchange_weak(s.reclaim_next, base + i + 1, std::memory_order_release, std::memory_order_relaxed)) { }
@@ -1168,7 +1178,8 @@ inline MsgPack::Index::iterator MsgPack::Index::emplace(std::string_view key, st
 
 
 // An erase releases what its places hold besides its own bodies; the slot is free if no handle reaches it, else
-// KEPT: the release that takes its count to 0 hands it back (`_reclaim`).
+// KEPT and detached: the release that takes its count to 0 hands it back (`_reclaim`). It runs before the map's
+// entries move over the erased one.
 inline void MsgPack::Index::erase(iterator it) noexcept {
 	auto& chain = *_first;
 	Block* block = it._block;
@@ -1181,6 +1192,7 @@ inline void MsgPack::Index::erase(iterator it) noexcept {
 		_free(block, i);
 	} else {
 		block->state[i] = Block::KEPT;
+		s.detach();
 	}
 }
 
@@ -1226,7 +1238,6 @@ inline void MsgPack::Index::clear() noexcept {
 	}
 	if (_first.use_count() > 1) {
 		auto& chain = *_first;
-		chain.orphaned.store(true, std::memory_order_release);
 		for (Block* b = &chain; b; b = b->next.get()) {
 			for (std::uint32_t i = 0; i < b->used; ++i) {
 				auto& s = b->slot(i);
