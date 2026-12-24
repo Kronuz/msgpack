@@ -1278,7 +1278,6 @@ inline std::shared_ptr<MsgPack::Body> MsgPack::_leave(std::shared_ptr<Body> b) n
 	} catch (...) {
 		// No control block (the failed constructor ran the deleter): an alias that holds the chain, and a
 		// count nothing gives back, so the slot stays until its block goes.
-		home->slot(i).away.fetch_add(1, std::memory_order_relaxed);
 		return std::shared_ptr<Body>(std::move(head), b.get());
 	}
 }
