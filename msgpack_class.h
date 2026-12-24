@@ -1307,7 +1307,7 @@ inline std::shared_ptr<MsgPack::Body> MsgPack::_store(std::shared_ptr<Body> b) c
 		case Place::OUTSIDE:
 			return _leave(std::move(b));
 		case Place::ARRAY:
-			return std::make_shared<Body>(*b->_obj);   // a vector moves its elements: a copy, never a link
+			break;   // a vector moves its elements: a copy, never a link
 		case Place::MAP:
 			break;
 	}
