@@ -134,7 +134,7 @@ inline MsgPack* MsgPack::_init_array(size_t pos) {
 	if (_body->_home && !_body->_anchor) {
 		_body->_anchor = std::shared_ptr<Body>(_body.get(), [](Body*) noexcept { });
 	}
-	const auto& parent = _body->_home ? _body->_anchor : _body;
+	const auto parent = _link(_body);
 	try {
 		_body->array.reserve(_body->_capacity);
 		const auto pend = &_body->_obj->via.array.ptr[_body->_obj->via.array.size];
