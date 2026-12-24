@@ -1319,7 +1319,7 @@ inline std::shared_ptr<MsgPack::Body> MsgPack::_store(std::shared_ptr<Body> b) c
 	}
 	std::weak_ptr<Block> link = home->head->weak_from_this();
 	s.away.fetch_add(1, std::memory_order_relaxed);
-	return std::shared_ptr<Body>(b.get(), Away{nullptr, std::move(link), home, i});   // a throw gives the count back
+	return _leave(std::move(b));   // a throw gives the count back
 }
 
 
