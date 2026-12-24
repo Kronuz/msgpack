@@ -6,6 +6,24 @@ releases, so entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#msgpack) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-23
+
+### Changed
+
+- A map's index lives in blocks: its first search makes one allocation for all its keys (two bodies, the
+  entry and a table slot each), where it made two bodies and a hash node per key and a bucket array; puts
+  past the block chain a block twice the size. An indexing-shaped walk of C-logs-like / C-wiki-like
+  documents makes 11 / 6 allocations per document instead of 65 / 41 and runs 1.9x / 1.6x faster
+  (docs/design/map-ownership.md). Values,
+  iteration order and the wire format are unchanged. A handle moved out of a map costs one allocation; an
+  array inside a map, one more on its first search. See `docs/mechanisms/map-blocks.md`.
+- A body is 16 bytes smaller: its flags share one word.
+
+### Fixed
+
+- Erasing a map entry that was moved out, or an entry before one, no longer reads the missing body: the
+  entry's slot keeps its bodies.
+
 ## 2026-12-09
 
 ### Added

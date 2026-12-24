@@ -1,6 +1,8 @@
 # Map ownership: the block model or main's ownership over a pool
 
-Status: bake-off for the lead's decision (quest msgpack-map-blocks, Decisions 2026-12-23); (b)'s cost step is in Results. Both candidates meet
+Status: ruled (a), the block model (lead, quest msgpack-map-blocks, Decisions 2026-12-23): (b)'s cost step left it
+31% / 26% slower than (a). (a) is the implementation; its rules, each with its test and mutant, are in
+docs/mechanisms/map-blocks.md. What follows is the bake-off as it ran. Both candidates meet
 Xapiand's design D2 goal (indexing-allocations.md: a map's index about 4 / 3 allocations per C-logs / C-wiki
 document instead of 40.0 / 30.1) and pass every probe. **Recommendation: (b).** It gets the same allocation
 count with 1 new ownership rule instead of 11, keeps main's thread contract with no new hazard, and changes about 500
@@ -29,7 +31,8 @@ fewer header lines. (a) holds about 20% less memory per held document (two contr
     thread). The pool's allocate and free take a spin lock (`std::atomic_flag`), uncontended on the tree's thread;
     the live count is under that lock, so allocator copies are plain pointers.
 
-The harness is the same file set at all three commits (test/bakeoff/, base = main + harness at msgpack:e0a5603):
+The harness was the same file set at all three commits (test/bakeoff/, base = main + harness at msgpack:e0a5603;
+the walk and the comparisons with main are test/map_blocks/ now, the D1-D4 and churn probes test/map_ownership.h):
 the correctness review's probes unchanged, a probe of the design review's paths D1-D4, the 40-seed trace diffed
 against main's, and an indexing walk (`bench_docs.cc`): C-logs-like documents (13 keys in 3 maps, an array of 2)
 and C-wiki-like ones (9 keys in 3 maps, a body of a few KB), each decoded, every map and array iterated and every
