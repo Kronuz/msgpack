@@ -677,18 +677,18 @@ struct MsgPack::Body {
 	std::atomic_bool _lock;
 	bool _initialized;
 	bool _const;
+	bool _is_key;
+	bool _view;
 
 	// Every body is a node of a tree in a zone it shares (docs/mechanisms/zone-decode.md). A view's tree is
 	// read-only: its first write copies the tree into a zone of its own (O6).
 	std::shared_ptr<msgpack::zone> _zone;
 	msgpack::object _root;   // a root's header, never in the zone (O2); unused by a child
 	std::weak_ptr<Body> _parent;
-	bool _is_key;
 	size_t _pos;
 	MsgPack _key;
 	msgpack::object* _obj;
 	size_t _capacity;
-	bool _view;
 	Block* _home;   // the block this body lives in; null for a body of its own
 	// An array's elements link to it when the array lives in a block: it expires with the body.
 	std::shared_ptr<Body> _anchor;
@@ -707,15 +707,15 @@ struct MsgPack::Body {
 		  _lock(false),
 		  _initialized(false),
 		  _const(false),
+		  _is_key(false),
+		  _view(view),
 		  _zone(std::move(zone)),
 		  _root(root),
 		  _parent(std::shared_ptr<Body>()),
-		  _is_key(false),
 		  _pos(-1),
 		  _key(std::shared_ptr<Body>()),
 		  _obj(&_root),
 		  _capacity(size()),
-		  _view(view),
 		  _home(nullptr) { }
 
 	// A node of the parent's tree, of the parent's kind; `home` is its block, if it lives in one.
@@ -730,14 +730,14 @@ struct MsgPack::Body {
 			_lock(false),
 			_initialized(false),
 			_const(false),
+			_is_key(is_key),
+			_view(parent && parent->_view),
 			_zone(zone),
 			_parent(parent),
-			_is_key(is_key),
 			_pos(pos),
 			_key(key),
 			_obj(obj),
 			_capacity(size()),
-			_view(parent && parent->_view),
 			_home(home) { }
 
 	// A root over a deep copy of `v` in a zone of its own.
@@ -747,15 +747,15 @@ struct MsgPack::Body {
 		  _lock(false),
 		  _initialized(false),
 		  _const(false),
+		  _is_key(false),
+		  _view(false),
 		  _zone(std::make_shared<msgpack::zone>()),
 		  _root(std::forward<T>(v), *_zone),
 		  _parent(std::shared_ptr<Body>()),
-		  _is_key(false),
 		  _pos(-1),
 		  _key(std::shared_ptr<Body>()),
 		  _obj(&_root),
 		  _capacity(size()),
-		  _view(false),
 		  _home(nullptr) { }
 
 	// Drops the index of the elements past `from`, or of the children.
