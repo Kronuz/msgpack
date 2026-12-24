@@ -1120,7 +1120,6 @@ inline void MsgPack::Index::reserve(std::size_t n, std::size_t hint) {
 		}
 		return;
 	}
-	_reclaim();
 	auto& chain = *_first;
 	std::size_t room = chain.free_count;
 	for (Block* b = chain.fill; b; b = b->next.get()) {
