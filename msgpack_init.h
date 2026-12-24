@@ -53,7 +53,7 @@ inline MsgPack* MsgPack::_init_map(size_t pos) {
 		assert(_body->map.empty());
 		auto pool = msgpack_detail::Pool::create(msgpack_detail::Pool::estimate(std::max<size_t>(MSGPACK_POOL_MIN_KEYS, _body->_capacity),
 			2, sizeof(Body) + 4 * sizeof(void*), sizeof(Body::Entry) + sizeof(Node)));
-		_body->map = Body::Map(0, _body->map.hash_function(), _body->map.key_eq(), msgpack_detail::PoolAllocator<Body::Entry>(pool));
+		_body->map = Body::Map(0, _body->map.hash_function(), _body->map.key_eq(), msgpack_detail::PoolAllocator<Body::Entry, true>(pool));
 		_body->_hold.reset(pool);
 	}
 	if (_body->map.get_allocator().pool) {
@@ -68,7 +68,7 @@ inline MsgPack* MsgPack::_init_map(size_t pos) {
 		size_t pos;
 
 		operator std::pair<MsgPack, MsgPack>() const {
-			const msgpack_detail::PoolAllocator<Body> alloc(parent->map.get_allocator());
+			const msgpack_detail::PoolAllocator<Body> alloc(parent->map.get_allocator().pool);
 			auto key = MsgPack(std::allocate_shared<Body>(alloc, parent->_zone, parent, true, 0, nullptr, &kv->key));
 			auto val = MsgPack(std::allocate_shared<Body>(alloc, parent->_zone, parent, false, pos, key._body, &kv->val));
 			return { std::move(key), std::move(val) };
