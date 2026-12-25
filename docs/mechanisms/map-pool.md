@@ -34,7 +34,10 @@ map body ── map (PoolIndex) ──hold──> Pool ── chunk ── chunk
   `MsgPack::MAP()` and `MsgPack::ARRAY()` before their first element) keeps its object inline in `_root` and its
   `_zone` empty. `Body::zone()` makes the zone at the first write that needs storage (a string, a map's or an
   array's entries, a key's bytes); `Body::make_object()` builds every written object, keeping a scalar out of the
-  zone, a copy of one too. A node's zone is never empty: its parent has storage, so it has a zone.
+  zone, a copy of one too. Undefined is found by its bytes (an ext of type 0 and one zero byte), since each
+  translation unit has its own `::undefined` pointer and a linker may merge or not merge their literals, and the
+  value is re-pointed at the static marker, so nothing it keeps points into the source. A node's zone is never
+  empty: its parent has storage, so it has a zone.
 
 ## Ownership
 
@@ -77,4 +80,5 @@ per-node allocations did, up to its map's peak; freed nodes return to the system
 | A part keeps its pool | `msgpack_map_pool` (`test_parts_kept_past_their_map`), AddressSanitizer | `Pool::release()` destroying the pool while `_live` is not 0 |
 | Allocations equal frees | `msgpack_alloc` (`balanced` around every case) | the table never giving its hold back |
 | Buckets only grow | `msgpack_alloc` ("a value refilled with maps of alternating sizes") | a rehash to bit_ceil(capacity) on every fill |
+| Undefined from another unit needs no zone | `msgpack_alloc` ("undefined with another unit's marker"), `msgpack_map_pool` (its source freed, AddressSanitizer) | undefined found by the marker's address |
 | Releases on any thread | `msgpack_map_pool` (`test_parts_released_on_other_threads`), ThreadSanitizer | `Pool::lock()` taking no lock |

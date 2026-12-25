@@ -363,6 +363,29 @@ static void scalars() {
 	CHECK(count([] { MsgPack v = MsgPack::MAP(); CHECK(v.empty()); }) == 1);
 	CHECK(count([] { MsgPack v = MsgPack::ARRAY(); CHECK(v.empty()); }) == 1);
 
+	// Undefined from another translation unit points at that unit's marker, not this one's: it is found by
+	// its bytes, and the value points at the static marker, not at the source.
+	balanced("undefined with another unit's marker", [&] {
+		char other[2] = { 0, 0 };
+		msgpack::object o;
+		o.type = msgpack::type::EXT;
+		o.via.ext.ptr = other;
+		o.via.ext.size = 1;
+		std::optional<MsgPack> v;
+		CHECK(count([&] { v.emplace(o); }) == 1);
+		other[0] = 5;
+		CHECK(v->is_undefined());
+		CHECK(count([&] { MsgPack c = *v; CHECK(c.is_undefined()); }) == 1);
+		MsgPack m = MsgPack::unserialize(keys_wire(2));
+		CHECK(m.at("k0").u64() == 0);
+		other[0] = 0;
+		CHECK(news([&] { m.put("k0", *v); m.put("k1", o); }) == 0);
+		other[0] = 5;
+		CHECK(m.at("k0").is_undefined());
+		CHECK(m.at("k1").is_undefined());
+		CHECK(m.serialize() == MsgPack({ { "k0", MsgPack() }, { "k1", MsgPack() } }).serialize());
+	});
+
 	balanced("a scalar copied and assigned scalars", [&] {
 		MsgPack v(7);
 		CHECK(count([&] {

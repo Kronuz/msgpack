@@ -877,7 +877,8 @@ struct MsgPack::Body {
 		  _obj(&_root),
 		  _capacity(size()) { }
 
-	// Whether `o` keeps no storage: nil, a boolean, a number, or the undefined marker (static, msgpack_types.h).
+	// Whether `o` keeps no storage: nil, a boolean, a number, or undefined, whose bytes are the static
+	// marker's (_undefined()); checked by value, since each translation unit has its own `::undefined`.
 	static bool is_inline(const msgpack::object& o) noexcept {
 		switch (o.type) {
 			case msgpack::type::NIL:
@@ -887,10 +888,15 @@ struct MsgPack::Body {
 			case msgpack::type::FLOAT:
 				return true;
 			case msgpack::type::EXT:
-				return o.via.ext.ptr == ::undefined;
+				return o.via.ext.size == 1 && o.via.ext.ptr[0] == 0 && o.via.ext.ptr[1] == 0;
 			default:
 				return false;
 		}
+	}
+
+	// An inline `o` as it is; undefined re-pointed at the static marker, so nothing points into a zone.
+	static msgpack::object inline_object(const msgpack::object& o) noexcept {
+		return o.type == msgpack::type::EXT ? _undefined() : o;
 	}
 
 	// The tree's zone, made at the first write that needs storage.
@@ -910,11 +916,11 @@ struct MsgPack::Body {
 		} else {
 			if constexpr (std::is_same_v<D, msgpack::object>) {
 				if (is_inline(v)) {
-					return v;
+					return inline_object(v);
 				}
 			} else if constexpr (std::is_same_v<D, MsgPack>) {
 				if (is_inline(*v._const_body->_obj)) {
-					return *v._const_body->_obj;
+					return inline_object(*v._const_body->_obj);
 				}
 			}
 			return msgpack::object(std::forward<T>(v), zone());

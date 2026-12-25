@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <optional>
 #include <string>
 #include <thread>
@@ -327,6 +328,22 @@ static void test_scalar_born_values() {
 	out = long_text;
 	CHECK(out.str() == long_text);
 	CHECK(m.at("k2").u64() == 9);
+
+	// Undefined whose marker is another unit's, freed after the copy: nothing points at it.
+	{
+		auto marker = std::make_unique<char[]>(2);
+		msgpack::object o;
+		o.type = msgpack::type::EXT;
+		o.via.ext.ptr = marker.get();
+		o.via.ext.size = 1;
+		MsgPack u(o);
+		MsgPack held = MsgPack::MAP();
+		held.put("u", o);
+		marker.reset();
+		CHECK(u.is_undefined());
+		CHECK(held.at("u").is_undefined());
+		CHECK(u.serialize() == MsgPack().serialize());
+	}
 
 	std::printf("scalar-born values OK\n");
 }
