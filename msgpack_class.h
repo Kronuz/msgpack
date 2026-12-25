@@ -646,7 +646,7 @@ public:
 	void release() noexcept {
 		lock();
 		_held = false;
-		const bool dead = _live == 0;
+		const bool dead = true;
 		unlock();
 		if (dead) {
 			destroy();
