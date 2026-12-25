@@ -24,9 +24,7 @@
 // The MsgPack class, its nested Iterator and Body, and its msgpack adaptors.
 #pragma once
 
-#include <algorithm>
 #include <atomic>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -571,229 +569,8 @@ public:
 };
 
 
-namespace msgpack_detail {
-
-// A map's index memory (docs/mechanisms/map-pool.md): its children's control blocks, hash nodes and
-// buckets come from chunks of its own, the first one sized at its first key. The pool lives while its
-// map holds it or any allocation from it is live, so the chunks go with the last of them, on whichever
-// thread releases it; frees push onto per-size free lists that later allocations pop, so churn reuses.
-class Pool {
-	struct Chunk {
-		Chunk* next;
-	};
-	struct FreeList {
-		std::size_t size;
-		void* head;
-	};
-	static constexpr std::size_t align = alignof(std::max_align_t);
-	static constexpr std::size_t lists = 6;
-	static constexpr std::size_t header = (sizeof(Chunk) + align - 1) / align * align;
-
-	std::atomic_flag _busy = ATOMIC_FLAG_INIT;   // frees may come from another thread
-	long _live;                                  // allocations not freed yet, under the lock
-	bool _held;                                  // the map holds it (PoolIndex)
-	Chunk* _chunks;                              // chained chunks, newest first; the first is this one's
-	char* _bump;
-	char* _end;
-	std::size_t _last;                           // bytes of the newest chunk
-	FreeList _free[lists];
-
-	static std::size_t round(std::size_t n) noexcept {
-		return (n + align - 1) / align * align;
-	}
-
-	void lock() noexcept {
-		while (_busy.test_and_set(std::memory_order_acquire)) { }
-	}
-
-	void unlock() noexcept {
-		_busy.clear(std::memory_order_release);
-	}
-
-	Pool(char* first, std::size_t bytes) noexcept
-		: _live(0), _held(true), _chunks(nullptr), _bump(first), _end(first + bytes), _last(bytes), _free{} { }
-
-	~Pool() {
-		for (auto c = _chunks; c; ) {
-			auto next = c->next;
-			::operator delete(c);
-			c = next;
-		}
-	}
-
-public:
-	// The bytes a container of `entries` children takes: `bodies` control blocks of `body` bytes (a key's
-	// and a value's) and a node each, and three bucket pointers each for its bucket arrays (a power of two
-	// at or over the size, and the smaller ones it outgrew).
-	static std::size_t estimate(std::size_t entries, std::size_t bodies, std::size_t body, std::size_t node) noexcept {
-		return entries * (bodies * round(body) + round(node) + 3 * sizeof(void*)) + 4 * sizeof(void*);
-	}
-
-	// One allocation: this header and the first chunk.
-	static Pool* create(std::size_t bytes) {
-		bytes = round(bytes);
-		const std::size_t self = round(sizeof(Pool));
-		auto mem = static_cast<char*>(::operator new(self + bytes));
-		return ::new (mem) Pool(mem + self, bytes);
-	}
-
-	void destroy() noexcept {
-		this->~Pool();
-		::operator delete(static_cast<void*>(this));
-	}
-
-	// The map lets go: the pool goes now, or with its last live allocation.
-	void release() noexcept {
-		lock();
-		_held = false;
-		const bool dead = _live == 0;
-		unlock();
-		if (dead) {
-			destroy();
-		}
-	}
-
-	void* allocate(std::size_t n) {
-		n = round(n);
-		lock();
-		for (auto& f : _free) {
-			if (f.size == n && f.head) {
-				void* p = f.head;
-				f.head = *static_cast<void**>(p);
-				++_live;
-				unlock();
-				return p;
-			}
-		}
-		if (static_cast<std::size_t>(_end - _bump) < n) {
-			// A chunk twice the last, or the request's size.
-			std::size_t bytes = std::max(2 * _last, n);
-			Chunk* c;
-			try {
-				c = static_cast<Chunk*>(::operator new(header + bytes));
-			} catch (...) {
-				unlock();
-				throw;
-			}
-			c->next = _chunks;
-			_chunks = c;
-			_bump = reinterpret_cast<char*>(c) + header;
-			_end = _bump + bytes;
-			_last = bytes;
-		}
-		void* p = _bump;
-		_bump += n;
-		++_live;
-		unlock();
-		return p;
-	}
-
-	// Single objects (control blocks, nodes) go on their size's free list. An array (a bucket array outgrown
-	// by a rehash) stays in its chunk until the pool goes: buckets only grow, doubling, so that is under the peak.
-	void deallocate(void* p, std::size_t n, bool single) noexcept {
-		n = round(n);
-		lock();
-		if (single) {
-			for (auto& f : _free) {
-				if (f.size == n || f.size == 0) {
-					f.size = n;
-					*static_cast<void**>(p) = f.head;
-					f.head = p;
-					break;
-				}
-			}
-		}
-		const bool dead = --_live == 0 && !_held;
-		unlock();
-		if (dead) {
-			destroy();
-		}
-	}
-};
-
-
-// An allocator over a Pool; without one (a container not indexed yet), the global heap.
-template <typename T>
-struct PoolAllocator {
-	using value_type = T;
-	using propagate_on_container_copy_assignment = std::true_type;
-	using propagate_on_container_move_assignment = std::true_type;
-	using propagate_on_container_swap = std::true_type;
-
-	Pool* pool;
-
-	PoolAllocator() noexcept : pool(nullptr) { }
-
-	explicit PoolAllocator(Pool* p) noexcept : pool(p) { }
-
-	template <typename U>
-	PoolAllocator(const PoolAllocator<U>& o) noexcept : pool(o.pool) { }
-
-	T* allocate(std::size_t n) {
-		if (pool) {
-			return static_cast<T*>(pool->allocate(n * sizeof(T)));
-		}
-		return std::allocator<T>().allocate(n);
-	}
-
-	void deallocate(T* p, std::size_t n) noexcept {
-		if (pool) {
-			pool->deallocate(p, n * sizeof(T), n == 1);
-		} else {
-			std::allocator<T>().deallocate(p, n);
-		}
-	}
-
-	template <typename U>
-	bool operator==(const PoolAllocator<U>& o) const noexcept {
-		return pool == o.pool;
-	}
-
-	template <typename U>
-	bool operator!=(const PoolAllocator<U>& o) const noexcept {
-		return pool != o.pool;
-	}
-};
-
-
-// A map's index, holding the pool its allocator names: its nodes and buckets go first, then the hold.
-template <typename Table>
-struct PoolIndex : Table {
-	using Table::Table;
-	using Table::operator=;
-
-	PoolIndex() = default;
-	PoolIndex(const PoolIndex&) = delete;
-	PoolIndex& operator=(const PoolIndex&) = delete;
-
-	~PoolIndex() {
-		if (auto pool = this->get_allocator().pool) {
-			{
-				Table gone(std::move(static_cast<Table&>(*this)));   // leaves this one empty, owning nothing
-			}
-			pool->release();
-		}
-	}
-};
-
-// The C++ types whose msgpack object keeps no storage, so a value of one needs no zone (docs/mechanisms/map-pool.md).
-template <typename T, typename... U>
-inline constexpr bool one_of = (std::is_same_v<T, U> || ...);
-
-template <typename T>
-inline constexpr bool inline_type = one_of<T, std::nullptr_t, bool, float, double, char, signed char, unsigned char,
-	short, unsigned short, int, unsigned, long, unsigned long, long long, unsigned long long>;
-
-}  // namespace msgpack_detail
-
-
 struct MsgPack::Body {
-	using Entry = std::pair<const std::string_view, std::pair<MsgPack, MsgPack>>;
-	using Table = std::unordered_map<std::string_view, std::pair<MsgPack, MsgPack>, std::hash<std::string_view>,
-		std::equal_to<std::string_view>, msgpack_detail::PoolAllocator<Entry>>;
-	using Map = msgpack_detail::PoolIndex<Table>;
-
-	Map map;
+	std::unordered_map<std::string_view, std::pair<MsgPack, MsgPack>> map;
 	std::vector<MsgPack> array;
 
 	mutable atomic_shared_ptr<const Data> _data;
@@ -802,19 +579,18 @@ struct MsgPack::Body {
 	std::atomic_bool _lock;
 	bool _initialized;
 	bool _const;
-	bool _is_key;
-	bool _view;
 
 	// Every body is a node of a tree in a zone it shares (docs/mechanisms/zone-decode.md). A view's tree is
-	// read-only: its first write copies the tree into a zone of its own (O6). A root born a scalar has none
-	// until a write needs storage (zone(), make_object()); a node's is never empty: its parent has storage.
+	// read-only: its first write copies the tree into a zone of its own (O6).
 	std::shared_ptr<msgpack::zone> _zone;
 	msgpack::object _root;   // a root's header, never in the zone (O2); unused by a child
 	std::weak_ptr<Body> _parent;
+	bool _is_key;
 	size_t _pos;
 	MsgPack _key;
 	msgpack::object* _obj;
 	size_t _capacity;
+	bool _view;
 
 	// A view's entries in storage of its own: a map whose index met a repeated key folds here, and so its
 	// ancestors hold their entries here too, so the value's tree differs from the shared one (O7).
@@ -830,15 +606,15 @@ struct MsgPack::Body {
 		  _lock(false),
 		  _initialized(false),
 		  _const(false),
-		  _is_key(false),
-		  _view(view),
 		  _zone(std::move(zone)),
 		  _root(root),
 		  _parent(std::shared_ptr<Body>()),
+		  _is_key(false),
 		  _pos(-1),
 		  _key(std::shared_ptr<Body>()),
 		  _obj(&_root),
-		  _capacity(size()) { }
+		  _capacity(size()),
+		  _view(view) { }
 
 	// A node of the parent's tree, of the parent's kind.
 	Body(const std::shared_ptr<msgpack::zone>& zone,
@@ -851,75 +627,31 @@ struct MsgPack::Body {
 			_lock(false),
 			_initialized(false),
 			_const(false),
-			_is_key(is_key),
-			_view(parent && parent->_view),
 			_zone(zone),
 			_parent(parent),
+			_is_key(is_key),
 			_pos(pos),
 			_key(key),
 			_obj(obj),
-			_capacity(size()) { }
+			_capacity(size()),
+			_view(parent && parent->_view) { }
 
-	// A root over a deep copy of `v` in a zone of its own, or over `v` alone when it needs no storage.
+	// A root over a deep copy of `v` in a zone of its own.
 	template <typename T>
 	Body(T&& v)
 		: _flags(0),
 		  _lock(false),
 		  _initialized(false),
 		  _const(false),
-		  _is_key(false),
-		  _view(false),
-		  _zone(),
-		  _root(make_object(std::forward<T>(v))),
+		  _zone(std::make_shared<msgpack::zone>()),
+		  _root(std::forward<T>(v), *_zone),
 		  _parent(std::shared_ptr<Body>()),
+		  _is_key(false),
 		  _pos(-1),
 		  _key(std::shared_ptr<Body>()),
 		  _obj(&_root),
-		  _capacity(size()) { }
-
-	// Whether `o` keeps no storage: nil, a boolean, a number, or the undefined marker (static, msgpack_types.h).
-	static bool is_inline(const msgpack::object& o) noexcept {
-		switch (o.type) {
-			case msgpack::type::NIL:
-			case msgpack::type::BOOLEAN:
-			case msgpack::type::POSITIVE_INTEGER:
-			case msgpack::type::NEGATIVE_INTEGER:
-			case msgpack::type::FLOAT:
-				return true;
-			case msgpack::type::EXT:
-				return o.via.ext.ptr == ::undefined;
-			default:
-				return false;
-		}
-	}
-
-	// The tree's zone, made at the first write that needs storage.
-	msgpack::zone& zone() {
-		if (!_zone) {
-			_zone = std::make_shared<msgpack::zone>();
-		}
-		return *_zone;
-	}
-
-	// `v` as an object of this tree: a scalar as it is, anything else copied into the zone.
-	template <typename T>
-	msgpack::object make_object(T&& v) {
-		using D = std::decay_t<T>;
-		if constexpr (msgpack_detail::inline_type<D>) {
-			return msgpack::object(v);
-		} else {
-			if constexpr (std::is_same_v<D, msgpack::object>) {
-				if (is_inline(v)) {
-					return v;
-				}
-			} else if constexpr (std::is_same_v<D, MsgPack>) {
-				if (is_inline(*v._const_body->_obj)) {
-					return *v._const_body->_obj;
-				}
-			}
-			return msgpack::object(std::forward<T>(v), zone());
-		}
-	}
+		  _capacity(size()),
+		  _view(false) { }
 
 	MsgPack& at(size_t pos) {
 		return array.at(pos);

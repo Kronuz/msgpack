@@ -123,7 +123,7 @@ inline void MsgPack::_assignment(T&& v) {
 		THROW(msgpack::const_error, "Locked object");
 	}
 	_writable();
-	msgpack::object obj = _body->make_object(std::forward<T>(v));
+	msgpack::object obj(std::forward<T>(v), *_body->_zone);
 	if (_body->_is_key) {
 		// Rename key, if the assignment is acting on a map key...
 		// We expect obj to be a string:
