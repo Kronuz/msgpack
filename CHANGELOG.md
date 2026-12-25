@@ -6,6 +6,27 @@ releases, so entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#msgpack) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-24
+
+### Changed
+
+- A map's index takes its memory from one pool per map: its first search makes one allocation (a chunk for
+  max(8, k) keys' bodies, hash nodes and buckets) where it made 3k + 1, up to 8 puts into a new map stay in
+  it, and growth chains chunks twice the last. Freed bodies and nodes are reused from free lists; the buckets
+  only grow, so a pool's memory is bounded by its map's peak and is returned when the map and every part
+  taken out of it are gone. Ownership, iteration order, the wire format and the thread rule are unchanged.
+  See `docs/mechanisms/map-pool.md`.
+- A value born a scalar (nil, a boolean, a number, undefined, and so `MsgPack()`, `MAP()` and `ARRAY()`)
+  makes no zone: one allocation, its body, where it made three. Its zone is made at the first write that
+  needs storage. A scalar copied or stored keeps nothing in a zone.
+- Known cost: a map's first chunk is sized for at least 8 keys, so an indexed small map holds more memory
+  than before until it goes.
+
+### Added
+
+- `msgpack_map_pool` test: parts kept past their map and released on other threads, nested maps changed
+  after a search and values born scalars, by value, for AddressSanitizer and ThreadSanitizer.
+
 ## 2026-12-09
 
 ### Added

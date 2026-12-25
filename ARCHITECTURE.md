@@ -24,7 +24,20 @@ That choice is deliberate. Xapiand catches these exceptions through its own hier
 
 `msgpack.h` wraps `msgpack::object` with a JSON-like value API. Maps and arrays are lazily materialized into C++ containers when accessed, then written back into the underlying msgpack object storage. The original growth factors, reserve paths, undefined extension type, selector syntax, conversions, and serialize/unserialize format are preserved.
 
-A value owns a `Body`: a `msgpack::zone` (the arena that holds the tree), the root `msgpack::object`, and the lazily built index of its maps and arrays. Every child of a map or array shares its parent's zone and root through `shared_ptr`, so a part taken out of a value keeps the whole tree alive.
+A value owns a `Body`: a `msgpack::zone` (the arena that holds the tree), the root `msgpack::object`, and the lazily built index of its maps and arrays. Every child of a map or array shares its parent's zone and root through `shared_ptr`, so a part taken out of a value keeps the whole tree alive. A root born a scalar (nil, a boolean, a number, undefined, so also an empty `MAP()` or `ARRAY()`) has no zone: its object is inline in the body, and `Body::zone()` makes the zone at the first write that needs storage.
+
+**A map's index comes from one pool per map** (docs/mechanisms/map-pool.md). The key and value bodies' control blocks, the hash nodes and the bucket arrays of a map's index are allocated from a `msgpack_detail::Pool` the index holds: its first search makes one allocation, a chunk for max(8, k) keys, and growth chains chunks twice the last. Ownership is unchanged, and every link owns or is weak:
+
+| Link | What it owns |
+|---|---|
+| A table entry's key and value | the body (its own control block, in the pool) |
+| A value's `_key` | its key's body |
+| `_parent` | nothing: a `weak_ptr` |
+| `_zone` | the tree's zone (none for a root born a scalar) |
+| The table's allocator (`PoolIndex`) | one count of its pool, given back when the table goes |
+| Each pooled allocation | one count of its pool, given back when it is freed |
+
+The pool owns only its chunks, so it closes no cycle, and it goes with its last count, on whichever thread gives that back: a part moved out of a map keeps the map's chunks alive until it goes. **The buckets only grow**: a fill rehashes only to a larger power of two, so a map refilled smaller keeps its peak array, an outgrown array stays in its chunk, and a pool's memory is bounded by its map's peak (`msgpack_alloc`, "a value refilled with maps of alternating sizes").
 
 **A map holds each key once.** A document may repeat a key (the wire format allows it). When a map is first filled, the last value of a repeated key wins and takes the position of the key's first occurrence: `{"a":1,"a":2,"b":3,"c":4}` becomes `{"a":2,"b":3,"c":4}`. The merge edits the tree, so `serialize()`, copies and `hash()` after it see the merged map, and a map that nothing has filled still serializes as it came (and `size()` of it counts the entries as they came). `test/merge_test.cc` holds this against a reference built on `std::map` (`test/model.h`). `hash()` of a map reached through maps has the same value as the merged map; a map inside an array is hashed as its packed bytes, merged or not.
 
@@ -42,7 +55,7 @@ A value owns a `Body`: a `msgpack::zone` (the arena that holds the tree), the ro
 
 **`update()` checks, then applies.** The merge makes its first pass (`_update_check`) with the calls of the second (`_update_apply`) that can throw for a reason other than memory: reading the source and the target by key (a map with a key that is not a string throws), a target that is not a container, and a constant or locked value. Only when that pass finishes does the second change the tree, so an `update()` that throws for those reasons has changed nothing. An allocation that fails in the second pass leaves the entries before it applied. A copy of the value to build the result aside would make that atomic too, at the cost of the whole value on every call and of the references held into it. `test/update_test.cc` holds the outcome and the document after a throw against a model.
 
-**Copies are deep.** `MsgPack(const MsgPack&)` and `operator=(const MsgPack&)` allocate a new zone and copy every node into it (`object_with_zone`). The copy and its source share nothing. A copy costs time and memory in proportion to the size of the value; a move transfers the `shared_ptr<Body>` and costs one pointer swap.
+**Copies are deep.** `MsgPack(const MsgPack&)` and `operator=(const MsgPack&)` allocate a new zone and copy every node into it (`object_with_zone`); a scalar is copied inline, with no zone. The copy and its source share nothing. A copy costs time and memory in proportion to the size of the value; a move transfers the `shared_ptr<Body>` and costs one pointer swap.
 
 **The tree is the source of truth.** The index of `Body` objects is built on first touch of a map or array and always points into the tree, so an operation that only reads the data can read the tree directly:
 
@@ -69,6 +82,7 @@ The vendored `msgpack/exception.hpp` still includes `exception.h` directly. In s
 ## Invariants
 
 - **Wire format is byte-identical.** Do not change the `UNDEFINED` extension type, msgpack-c pack/unpack behavior, or the serialized bytes emitted by `MsgPack::serialize()`.
+- **Every link owns or is weak; a pool owns only its chunks.** A table entry owns its key and value, a value its key, a body its tree's zone; `_parent` is weak; the pool lives while its index holds it or an allocation from it is live (`msgpack_map_pool` under AddressSanitizer and ThreadSanitizer, `msgpack_alloc`'s allocations equal frees).
 - **Copy semantics are preserved.** A copy is deep. Lazy fill, reserve, map key storage, and parent/key update behavior are lifted from Xapiand.
 - **`unserialize`, `hash()` and `to_string()` give what the earlier implementation gave**, for every input except the three that implementation got wrong (a repeated key in a map, growing an array of maps, and a fill that throws on a key that is not a string; see the CHANGELOG): the same values, offsets, exceptions, and the same changes to the tree; `erase` of the last element of an array or map returns 1 here and 0 there, so the differential test compares the change in size; and the text of a document with a `NaN` or `Inf` goes on past the number (`null`) where the frozen text stops, so `msgpack_diff` requires the frozen text to be the beginning of the current one. `test/diff_test.cc` checks them against the frozen `test/frozen_msgpack.h`, reading a document that repeats a key as the merged document on the frozen side. `test/merge_test.cc` and `test/growth_test.cc` hold the two fixes to a model.
 - **The msgpack-c fork stays forked.** Its exceptions inherit `BaseException` by design.
