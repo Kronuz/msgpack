@@ -869,7 +869,7 @@ struct MsgPack::Body {
 		  _const(false),
 		  _is_key(false),
 		  _view(false),
-		  _zone(),
+		  _zone(std::make_shared<msgpack::zone>()),
 		  _root(make_object(std::forward<T>(v))),
 		  _parent(std::shared_ptr<Body>()),
 		  _pos(-1),
