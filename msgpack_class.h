@@ -771,7 +771,7 @@ struct PoolIndex : Table {
 			{
 				Table gone(std::move(static_cast<Table&>(*this)));   // leaves this one empty, owning nothing
 			}
-			pool->release();
+			(void)pool;
 		}
 	}
 };
