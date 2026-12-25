@@ -603,7 +603,6 @@ class Pool {
 	}
 
 	void lock() noexcept {
-		while (_busy.test_and_set(std::memory_order_acquire)) { }
 	}
 
 	void unlock() noexcept {
