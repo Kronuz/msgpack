@@ -573,8 +573,8 @@ public:
 
 namespace msgpack_detail {
 
-// A container's index memory (docs/design/map-ownership.md): its children's control blocks, hash nodes
-// and buckets come from chunks of its own, the first one sized at its first key. The pool lives while its
+// A map's index memory (docs/mechanisms/map-pool.md): its children's control blocks, hash nodes and
+// buckets come from chunks of its own, the first one sized at its first key. The pool lives while its
 // map holds it or any allocation from it is live, so the chunks go with the last of them, on whichever
 // thread releases it; frees push onto per-size free lists that later allocations pop, so churn reuses.
 class Pool {
@@ -623,8 +623,8 @@ class Pool {
 
 public:
 	// The bytes a container of `entries` children takes: `bodies` control blocks of `body` bytes (a key's
-	// and a value's) and a node each, and three bucket pointers each for the bucket arrays its rehashes
-	// make (a prime count at or over the size, growing by about twice).
+	// and a value's) and a node each, and three bucket pointers each for its bucket arrays (a power of two
+	// at or over the size, and the smaller ones it outgrew).
 	static std::size_t estimate(std::size_t entries, std::size_t bodies, std::size_t body, std::size_t node) noexcept {
 		return entries * (bodies * round(body) + round(node) + 3 * sizeof(void*)) + 4 * sizeof(void*);
 	}
@@ -776,6 +776,14 @@ struct PoolIndex : Table {
 	}
 };
 
+// The C++ types whose msgpack object keeps no storage, so a value of one needs no zone (docs/mechanisms/map-pool.md).
+template <typename T, typename... U>
+inline constexpr bool one_of = (std::is_same_v<T, U> || ...);
+
+template <typename T>
+inline constexpr bool inline_type = one_of<T, std::nullptr_t, bool, float, double, char, signed char, unsigned char,
+	short, unsigned short, int, unsigned, long, unsigned long, long long, unsigned long long>;
+
 }  // namespace msgpack_detail
 
 
@@ -798,7 +806,8 @@ struct MsgPack::Body {
 	bool _view;
 
 	// Every body is a node of a tree in a zone it shares (docs/mechanisms/zone-decode.md). A view's tree is
-	// read-only: its first write copies the tree into a zone of its own (O6).
+	// read-only: its first write copies the tree into a zone of its own (O6). A root born a scalar has none
+	// until a write needs storage (zone(), make_object()); a node's is never empty: its parent has storage.
 	std::shared_ptr<msgpack::zone> _zone;
 	msgpack::object _root;   // a root's header, never in the zone (O2); unused by a child
 	std::weak_ptr<Body> _parent;
@@ -851,7 +860,7 @@ struct MsgPack::Body {
 			_obj(obj),
 			_capacity(size()) { }
 
-	// A root over a deep copy of `v` in a zone of its own.
+	// A root over a deep copy of `v` in a zone of its own, or over `v` alone when it needs no storage.
 	template <typename T>
 	Body(T&& v)
 		: _flags(0),
@@ -860,13 +869,57 @@ struct MsgPack::Body {
 		  _const(false),
 		  _is_key(false),
 		  _view(false),
-		  _zone(std::make_shared<msgpack::zone>()),
-		  _root(std::forward<T>(v), *_zone),
+		  _zone(),
+		  _root(make_object(std::forward<T>(v))),
 		  _parent(std::shared_ptr<Body>()),
 		  _pos(-1),
 		  _key(std::shared_ptr<Body>()),
 		  _obj(&_root),
 		  _capacity(size()) { }
+
+	// Whether `o` keeps no storage: nil, a boolean, a number, or the undefined marker (static, msgpack_types.h).
+	static bool is_inline(const msgpack::object& o) noexcept {
+		switch (o.type) {
+			case msgpack::type::NIL:
+			case msgpack::type::BOOLEAN:
+			case msgpack::type::POSITIVE_INTEGER:
+			case msgpack::type::NEGATIVE_INTEGER:
+			case msgpack::type::FLOAT:
+				return true;
+			case msgpack::type::EXT:
+				return o.via.ext.ptr == ::undefined;
+			default:
+				return false;
+		}
+	}
+
+	// The tree's zone, made at the first write that needs storage.
+	msgpack::zone& zone() {
+		if (!_zone) {
+			_zone = std::make_shared<msgpack::zone>();
+		}
+		return *_zone;
+	}
+
+	// `v` as an object of this tree: a scalar as it is, anything else copied into the zone.
+	template <typename T>
+	msgpack::object make_object(T&& v) {
+		using D = std::decay_t<T>;
+		if constexpr (msgpack_detail::inline_type<D>) {
+			return msgpack::object(v);
+		} else {
+			if constexpr (std::is_same_v<D, msgpack::object>) {
+				if (is_inline(v)) {
+					return v;
+				}
+			} else if constexpr (std::is_same_v<D, MsgPack>) {
+				if (is_inline(*v._const_body->_obj)) {
+					return *v._const_body->_obj;
+				}
+			}
+			return msgpack::object(std::forward<T>(v), zone());
+		}
+	}
 
 	MsgPack& at(size_t pos) {
 		return array.at(pos);

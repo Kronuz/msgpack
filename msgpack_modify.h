@@ -354,10 +354,10 @@ inline std::pair<MsgPack*, bool> MsgPack::_put(std::string_view key, T&& val, bo
 				auto p = &_body->_obj->via.map.ptr[_body->_obj->via.map.size];
 				p->key.type = msgpack::type::STR;
 				p->key.via.str.size = static_cast<uint32_t>(key.size());
-				auto ptr = static_cast<char*>(_body->_zone->allocate_align(p->key.via.str.size));
+				auto ptr = static_cast<char*>(_body->zone().allocate_align(p->key.via.str.size));
 				std::memcpy(ptr, key.data(), p->key.via.str.size);
 				p->key.via.str.ptr = ptr;
-				p->val = msgpack::object(std::forward<T>(val), *_body->_zone);
+				p->val = _body->make_object(std::forward<T>(val));
 				++_body->_obj->via.map.size;
 				try {
 					return std::make_pair(_init_map(_body->map.size()), true);
@@ -374,7 +374,7 @@ inline std::pair<MsgPack*, bool> MsgPack::_put(std::string_view key, T&& val, bo
 					if (old_value._body->_lock) {
 						THROW(msgpack::const_error, "Locked object");
 					}
-					msgpack::object obj(std::forward<T>(val), *_body->_zone);
+					msgpack::object obj = _body->make_object(std::forward<T>(val));
 					old_value._deinitialize();
 					_body->_obj->via.map.ptr[pos].val = obj;
 					old_value._body->_capacity = old_value._body->size();
@@ -418,7 +418,7 @@ inline std::pair<MsgPack*, bool> MsgPack::_put(size_t pos, T&& val, bool overwri
 				}
 
 				try {
-					*p = msgpack::object(std::forward<T>(val), *_body->_zone);
+					*p = _body->make_object(std::forward<T>(val));
 					++_body->_obj->via.array.size;
 					return std::make_pair(_init_array(_body->array.size()), true);
 				} catch (...) {
@@ -432,7 +432,7 @@ inline std::pair<MsgPack*, bool> MsgPack::_put(size_t pos, T&& val, bool overwri
 					if (old_value._body->_lock) {
 						THROW(msgpack::const_error, "Locked object");
 					}
-					msgpack::object obj(std::forward<T>(val), *_body->_zone);
+					msgpack::object obj = _body->make_object(std::forward<T>(val));
 					old_value._deinitialize();
 					_body->_obj->via.array.ptr[pos] = obj;
 					old_value._body->_capacity = old_value._body->size();
@@ -501,7 +501,7 @@ inline std::pair<MsgPack*, bool> MsgPack::_insert(size_t pos, T&& val, bool over
 				}
 
 				try {
-					*p = msgpack::object(std::forward<T>(val), *_body->_zone);
+					*p = _body->make_object(std::forward<T>(val));
 					++_body->_obj->via.array.size;
 					return std::make_pair(_init_array(_body->array.size()), true);
 				} catch (...) {
@@ -514,7 +514,7 @@ inline std::pair<MsgPack*, bool> MsgPack::_insert(size_t pos, T&& val, bool over
 
 					auto p = &_body->_obj->via.array.ptr[pos];
 					std::memmove(p + 1, p, (_body->_obj->via.array.size - pos) * sizeof(msgpack::object));
-					*p = msgpack::object(std::forward<T>(val), *_body->_zone);
+					*p = _body->make_object(std::forward<T>(val));
 					++_body->_obj->via.array.size;
 					return std::make_pair(_init_array(_body->array.size()), true);
 				} else {

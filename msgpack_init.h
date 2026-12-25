@@ -442,7 +442,7 @@ inline void MsgPack::_reserve_str(size_t rsize) {
 		while (nsize < rsize) {
 			nsize *= MSGPACK_GROWTH_FACTOR;
 		}
-		auto ptr = static_cast<char*>(_body->_zone->allocate_align(nsize));
+		auto ptr = static_cast<char*>(_body->zone().allocate_align(nsize));
 		if (_body->_obj->via.str.ptr != nullptr && _body->_capacity > 0) {
 			std::memcpy(ptr, _body->_obj->via.str.ptr, _body->_obj->via.str.size);
 			// std::memset(_body->_obj->via.str.ptr, 0, _body->_obj->via.str.size * sizeof(msgpack::object_kv));  // clear memory for debugging
@@ -466,7 +466,7 @@ inline void MsgPack::_reserve_map(size_t rsize) {
 		while (nsize < rsize) {
 			nsize *= MSGPACK_GROWTH_FACTOR;
 		}
-		auto ptr = static_cast<msgpack::object_kv*>(_body->_zone->allocate_align(nsize * sizeof(msgpack::object_kv)));
+		auto ptr = static_cast<msgpack::object_kv*>(_body->zone().allocate_align(nsize * sizeof(msgpack::object_kv)));
 		if (_body->_obj->via.map.ptr != nullptr && _body->_capacity > 0) {
 			std::memcpy(ptr, _body->_obj->via.map.ptr, _body->_obj->via.map.size * sizeof(msgpack::object_kv));
 			// std::memset(_body->_obj->via.map.ptr, 0, _body->_obj->via.map.size * sizeof(msgpack::object_kv));  // clear memory for debugging
@@ -494,7 +494,7 @@ inline void MsgPack::_reserve_array(size_t rsize) {
 		while (nsize < rsize) {
 			nsize *= MSGPACK_GROWTH_FACTOR;
 		}
-		auto ptr = static_cast<msgpack::object*>(_body->_zone->allocate_align(nsize * sizeof(msgpack::object)));
+		auto ptr = static_cast<msgpack::object*>(_body->zone().allocate_align(nsize * sizeof(msgpack::object)));
 		if (_body->_obj->via.array.ptr != nullptr && _body->_capacity > 0) {
 			std::memcpy(ptr, _body->_obj->via.array.ptr, _body->_obj->via.array.size * sizeof(msgpack::object));
 			// std::memset(_body->_obj->via.array.ptr, 0, _body->_obj->via.array.size * sizeof(msgpack::object));  // clear memory for debugging
