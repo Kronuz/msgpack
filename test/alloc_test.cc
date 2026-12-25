@@ -29,6 +29,7 @@ static std::atomic<std::size_t> g_allocations{0};
 static std::atomic<std::size_t> g_bytes{0};
 static std::atomic<std::size_t> g_news{0};   // operator new calls alone: bodies, hash nodes, blocks
 static std::atomic<long> g_live{0};          // allocations not freed yet
+static std::atomic<long> g_new_live{0};      // operator new's alone: a pool's chunks, not a zone's
 
 static void* counted_malloc(std::size_t n) {
 	++g_allocations;
@@ -72,13 +73,19 @@ void* operator new(std::size_t n) {
 	g_bytes += n;
 	if (void* p = std::malloc(n ? n : 1)) {
 		++g_live;
+		++g_new_live;
 		return p;
 	}
 	throw std::bad_alloc();
 }
 
-void operator delete(void* p) noexcept { counted_free(p); }
-void operator delete(void* p, std::size_t) noexcept { counted_free(p); }
+void operator delete(void* p) noexcept {
+	if (p) {
+		--g_new_live;
+	}
+	counted_free(p);
+}
+void operator delete(void* p, std::size_t) noexcept { operator delete(p); }
 
 // msgpack::zone allocates with ::malloc and frees with ::free: count those calls too.
 #define malloc(size) counted_malloc(size)
@@ -290,6 +297,28 @@ static void map_blocks() {
 		for (std::size_t i = 0; i < 9; ++i) {
 			CHECK(m.find(std::string("k") + std::to_string(i)) != m.end());
 		}
+	});
+
+	// A long-lived map's value refilled with maps of alternating sizes and searched each time: its index
+	// keeps its largest buckets, so no refill takes a chunk (a shrink would strand an array per cycle).
+	balanced("a value refilled with maps of alternating sizes", [&] {
+		const MsgPack big = MsgPack::unserialize(keys_wire(512));
+		const MsgPack small = MsgPack::unserialize(keys_wire(1));
+		MsgPack m = MsgPack::MAP();
+		const auto refill = [&] {
+			m.put("v", small);
+			CHECK(m.at("v").find("k0") != m.at("v").end());
+			m.put("v", big);
+			CHECK(m.at("v").find("k0") != m.at("v").end());
+		};
+		refill();
+		const long before = g_new_live;
+		for (std::size_t i = 0; i < 1000; ++i) {
+			refill();
+		}
+		std::printf("1000 refills of a map's value: %ld allocations kept\n", long(g_new_live - before));
+		CHECK(g_new_live == before);
+		CHECK(m.at("v").size() == 512);
 	});
 
 	// A handle moved out of a map keeps its block: readable after the map goes, and freed after it.

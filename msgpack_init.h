@@ -57,8 +57,12 @@ inline MsgPack* MsgPack::_init_map(size_t pos) {
 	}
 	if (_body->map.get_allocator().pool) {
 		// A power-of-two bucket count (at least 4) lets libc++ mask a hash instead of dividing it, and its
-		// growth keeps doubling; other libraries take the next prime as reserve would.
-		_body->map.rehash(std::bit_ceil(std::max<size_t>(4, _body->_capacity)));
+		// growth keeps doubling; other libraries take the next prime as reserve would. The buckets only grow:
+		// the pool keeps an outgrown array until it goes, so a shrink would strand one per refill.
+		const auto buckets = std::bit_ceil(std::max<size_t>(4, _body->_capacity));
+		if (buckets > _body->map.bucket_count()) {
+			_body->map.rehash(buckets);
+		}
 	}
 	// A new key's bodies, made by try_emplace only when the key is not in the index: one hash and one probe.
 	struct NewEntry {

@@ -689,7 +689,7 @@ public:
 	}
 
 	// Single objects (control blocks, nodes) go on their size's free list. An array (a bucket array outgrown
-	// by a rehash) stays in its chunk until the pool goes: rehashes double, so that is bounded by the peak.
+	// by a rehash) stays in its chunk until the pool goes: buckets only grow, doubling, so that is under the peak.
 	void deallocate(void* p, std::size_t n, bool single) noexcept {
 		n = round(n);
 		lock();
