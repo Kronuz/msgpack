@@ -141,6 +141,13 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	target_link_libraries(msgpack_lifetime_test PRIVATE msgpack Threads::Threads)
 	add_test(NAME msgpack_lifetime COMMAND msgpack_lifetime_test)
 
+	# A map's pool and a scalar's missing zone (docs/mechanisms/map-pool.md): parts kept past their map and
+	# released on other threads, nested maps changed after a search, by value; for AddressSanitizer and
+	# ThreadSanitizer.
+	add_executable(msgpack_map_pool_test test/map_pool_test.cc)
+	target_link_libraries(msgpack_map_pool_test PRIVATE msgpack Threads::Threads)
+	add_test(NAME msgpack_map_pool COMMAND msgpack_map_pool_test)
+
 	# Allocation counts against the frozen implementation, the hunt with allocations that fail, and the
 	# zone decode's corpus A/B. They replace global operator new, which the address, thread and memory
 	# sanitizer runtimes also define, so they are not built under those (UBSan alone is fine).
