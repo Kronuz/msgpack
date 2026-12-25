@@ -26,6 +26,10 @@
 
 #include "msgpack_class.h"
 
+#ifndef MSGPACK_POOL_MIN_KEYS
+#define MSGPACK_POOL_MIN_KEYS 8
+#endif
+
 inline MsgPack* MsgPack::_init_map(size_t pos) {
 	if (_body->_lock) {
 		assert(!_body->_lock);
@@ -40,7 +44,39 @@ inline MsgPack* MsgPack::_init_map(size_t pos) {
 			THROW(msgpack::type_error, "MAP keys must be of type STR");
 		}
 	}
-	_body->map.reserve(_body->_capacity);
+	if (pos == _body->_obj->via.map.size && !_body->map.get_allocator().pool) {
+		// Nothing to index yet: the pool waits for the first key.
+	} else if (!_body->map.get_allocator().pool) {
+		// The first key: one chunk for the bodies, nodes and buckets of max(8, capacity) keys (the bake-off
+		// measures other minimums through MSGPACK_POOL_MIN_KEYS).
+		using Node = std::pair<void*, std::size_t>;   // a hash node's next and hash, beside its entry
+		assert(_body->map.empty());
+		auto pool = msgpack_detail::Pool::create(msgpack_detail::Pool::estimate(std::max<size_t>(MSGPACK_POOL_MIN_KEYS, _body->_capacity),
+			2, sizeof(Body) + 4 * sizeof(void*), sizeof(Body::Entry) + sizeof(Node)));
+		_body->map = Body::Table(0, _body->map.hash_function(), _body->map.key_eq(), msgpack_detail::PoolAllocator<Body::Entry>(pool));
+	}
+	if (_body->map.get_allocator().pool) {
+		// A power-of-two bucket count (at least 4) lets libc++ mask a hash instead of dividing it, and its
+		// growth keeps doubling; other libraries take the next prime as reserve would. The buckets only grow:
+		// the pool keeps an outgrown array until it goes, so a shrink would strand one per refill.
+		const auto buckets = std::bit_ceil(std::max<size_t>(4, _body->_capacity));
+		if (buckets > _body->map.bucket_count()) {
+			_body->map.rehash(buckets);
+		}
+	}
+	// A new key's bodies, made by try_emplace only when the key is not in the index: one hash and one probe.
+	struct NewEntry {
+		const std::shared_ptr<Body>& parent;
+		msgpack::object_kv* kv;
+		size_t pos;
+
+		operator std::pair<MsgPack, MsgPack>() const {
+			const msgpack_detail::PoolAllocator<Body> alloc(parent->map.get_allocator());
+			auto key = MsgPack(std::allocate_shared<Body>(alloc, parent->_zone, parent, true, 0, nullptr, &kv->key));
+			auto val = MsgPack(std::allocate_shared<Body>(alloc, parent->_zone, parent, false, pos, key._body, &kv->val));
+			return { std::move(key), std::move(val) };
+		}
+	};
 	auto pend = &_body->_obj->via.map.ptr[_body->_obj->via.map.size];
 	auto first = &_body->_obj->via.map.ptr[pos];
 	auto p = first;
@@ -48,14 +84,9 @@ inline MsgPack* MsgPack::_init_map(size_t pos) {
 		for (; p < pend; ++p) {
 			assert(p->key.type == msgpack::type::STR);
 			std::string_view str_key(p->key.via.str.ptr, p->key.via.str.size);
-			auto pit = _body->map.find(str_key);
-			if (pit == _body->map.end()) {
-				auto last_key = MsgPack(std::make_shared<Body>(_body->_zone, _body, true, 0, nullptr, &p->key));
-				auto last_val = MsgPack(std::make_shared<Body>(_body->_zone, _body, false, pos++, last_key._body, &p->val));
-				pit = _body->map.emplace(
-					std::piecewise_construct,
-					std::forward_as_tuple(std::move(str_key)),
-					std::forward_as_tuple(std::move(last_key), std::move(last_val))).first;
+			auto [pit, inserted] = _body->map.try_emplace(str_key, NewEntry{ _body, p, pos });
+			if (inserted) {
+				++pos;
 			} else {
 				// A repeated key: the last value wins, in the position of the first. The entry
 				// moves into the value of the first one, and the entries after it move up by one.
@@ -553,7 +584,7 @@ inline void MsgPack::_own_entries(Body& b) {
 struct MsgPack::CopyPlan {
 	std::shared_ptr<msgpack::zone> zone;
 	msgpack::object root;
-	std::vector<std::vector<std::unordered_map<std::string_view, std::pair<MsgPack, MsgPack>>::node_type>> maps;
+	std::vector<std::vector<Body::Map::node_type>> maps;
 	size_t next_map = 0;
 };
 
