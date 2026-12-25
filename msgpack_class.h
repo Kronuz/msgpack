@@ -888,7 +888,7 @@ struct MsgPack::Body {
 			case msgpack::type::FLOAT:
 				return true;
 			case msgpack::type::EXT:
-				return o.via.ext.size == 1 && o.via.ext.ptr[0] == 0 && o.via.ext.ptr[1] == 0;
+				return o.via.ext.ptr == ::undefined;
 			default:
 				return false;
 		}
