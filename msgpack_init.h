@@ -60,7 +60,7 @@ inline MsgPack* MsgPack::_init_map(size_t pos) {
 		// growth keeps doubling; other libraries take the next prime as reserve would. The buckets only grow:
 		// the pool keeps an outgrown array until it goes, so a shrink would strand one per refill.
 		const auto buckets = std::bit_ceil(std::max<size_t>(4, _body->_capacity));
-		if (buckets > _body->map.bucket_count()) {
+		if (buckets != 0) {
 			_body->map.rehash(buckets);
 		}
 	}
