@@ -201,8 +201,8 @@ static std::string nested_wire(int b, int e) {
 
 
 // A map's index is one pool chunk (two bodies a key, its nodes and buckets) sized for the map's capacity, so a
-// search of a decoded map of k keys allocates once; puts into a new map take one chunk each time the map's
-// capacity grows (as its entries' storage does); and every chunk goes when the map goes.
+// search of a decoded map of k keys allocates once; puts into a new map take at most one chunk each time the
+// map's capacity grows (as its entries' storage does); and every chunk goes when the map goes.
 static void map_pool() {
 	for (std::size_t k : {std::size_t(1), std::size_t(8), std::size_t(9), std::size_t(1000)}) {
 		const std::string wire = keys_wire(k);
@@ -236,9 +236,11 @@ static void map_pool() {
 					}
 				}
 			});
-			// The first put also makes the map's zone, one operator new (its chunks are malloc's).
-			std::printf("%zu puts into a new map: %zu allocations, the zone and %zu chunks expected\n", k, grown, capacities);
-			CHECK(grown == 1 + capacities);
+			// The first put also makes the map's zone, one operator new (its chunks are malloc's). A capacity step
+			// takes a chunk only when the room left runs out: libstdc++'s prime bucket counts can leave a step
+			// its room (9 puts: 3 chunks there, 4 with libc++).
+			std::printf("%zu puts into a new map: %zu allocations, the zone and at most %zu chunks expected\n", k, grown, capacities);
+			CHECK(grown >= 2 && grown <= 1 + capacities);
 			CHECK(m.size() == k);
 			for (std::size_t i = 0; i < k; ++i) {
 				CHECK(m.at(keys[i]).u64() == i);

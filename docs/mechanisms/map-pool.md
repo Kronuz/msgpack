@@ -23,8 +23,8 @@ map body ── map (PoolIndex) ──hold──> Pool ── chunk ── chunk
   a library that rounds to a prime, `Pool::estimate`). A decoded map's capacity is its size, so a map of k keys
   indexes in one allocation and holds nothing for keys it does not have. Each time the capacity grows (by
   `MSGPACK_GROWTH_FACTOR`, as the entries' storage does) `Pool::grow` adds the keys it adds and the larger
-  bucket array to the next chunk, which is made when the room left runs out: k puts into a new map take one
-  chunk per capacity step (4, 6, 9, 13, ...), a decoded map given one put one more for its new capacity's keys,
+  bucket array to the next chunk, which is made when the room left runs out: k puts into a new map take at most
+  one chunk per capacity step (4, 6, 9, 13, ...), a decoded map given one put one more for its new capacity's keys,
   and an erase and a put that grow the capacity take none while the free lists serve. A request the estimate
   did not foresee gets a chunk of its own size, and the bump keeps the room it had.
 - **Free lists for single objects.** A freed control block or node goes on its size's free list
@@ -85,7 +85,7 @@ in Xapiand 2,113 such pools, 11.3 MiB, where main held 6.0 MiB for the same maps
 
 | Rule | Test | Fails at |
 |---|---|---|
-| One allocation per map's first search; puts chain a chunk per capacity step; a scalar has no zone | `msgpack_alloc` (`map_pool`, `scalars`) | main: 3k + 1 per map, a zone per scalar |
+| One allocation per map's first search; puts chain at most a chunk per capacity step; a scalar has no zone | `msgpack_alloc` (`map_pool`, `scalars`) | main: 3k + 1 per map, a zone per scalar |
 | A pool holds at most its capacity's keys at a large map's per-key cost, plus a bucket array and a header, while a part keeps it past its document, and nothing once the part goes | `msgpack_alloc` (`pool_bound_after_document`) | an 8-key first chunk |
 | A part keeps its pool | `msgpack_map_pool` (`test_parts_kept_past_their_map`), AddressSanitizer | `Pool::release()` destroying the pool while `_live` is not 0 |
 | Allocations equal frees | `msgpack_alloc` (`balanced` around every case) | the table never giving its hold back |
