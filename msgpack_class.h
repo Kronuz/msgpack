@@ -574,9 +574,10 @@ public:
 namespace msgpack_detail {
 
 // A map's index memory (docs/mechanisms/map-pool.md): its children's control blocks, hash nodes and
-// buckets come from chunks of its own, the first one sized at its first key. The pool lives while its
-// map holds it or any allocation from it is live, so the chunks go with the last of them, on whichever
-// thread releases it; frees push onto per-size free lists that later allocations pop, so churn reuses.
+// buckets come from chunks of its own, sized for the map's capacity: the first at its first key, one more
+// for each growth of that capacity. The pool lives while its map holds it or any allocation from it is
+// live, so the chunks go with the last of them, on whichever thread releases it; frees push onto per-size
+// free lists that later allocations pop, so churn reuses.
 class Pool {
 	struct Chunk {
 		Chunk* next;
@@ -595,7 +596,8 @@ class Pool {
 	Chunk* _chunks;                              // chained chunks, newest first; the first is this one's
 	char* _bump;
 	char* _end;
-	std::size_t _last;                           // bytes of the newest chunk
+	std::size_t _keys;                           // the map capacity its chunks are sized for
+	std::size_t _next;                           // bytes of the next chunk, for the capacity's growth
 	FreeList _free[lists];
 
 	static std::size_t round(std::size_t n) noexcept {
@@ -610,8 +612,16 @@ class Pool {
 		_busy.clear(std::memory_order_release);
 	}
 
-	Pool(char* first, std::size_t bytes) noexcept
-		: _live(0), _held(true), _chunks(nullptr), _bump(first), _end(first + bytes), _last(bytes), _free{} { }
+	Pool(char* first, std::size_t bytes, std::size_t keys) noexcept
+		: _live(0), _held(true), _chunks(nullptr), _bump(first), _end(first + bytes), _keys(keys), _next(0), _free{} { }
+
+	// A chunk of `bytes` on the chain, under the lock.
+	char* chain(std::size_t bytes) {
+		auto c = static_cast<Chunk*>(::operator new(header + bytes));
+		c->next = _chunks;
+		_chunks = c;
+		return reinterpret_cast<char*>(c) + header;
+	}
 
 	~Pool() {
 		for (auto c = _chunks; c; ) {
@@ -622,19 +632,32 @@ class Pool {
 	}
 
 public:
-	// The bytes a container of `entries` children takes: `bodies` control blocks of `body` bytes (a key's
-	// and a value's) and a node each, and three bucket pointers each for its bucket arrays (a power of two
-	// at or over the size, and the smaller ones it outgrew).
-	static std::size_t estimate(std::size_t entries, std::size_t bodies, std::size_t body, std::size_t node) noexcept {
-		return entries * (bodies * round(body) + round(node) + 3 * sizeof(void*)) + 4 * sizeof(void*);
+	// The bytes `entries` children of a container take: `bodies` control blocks of `body` bytes (a key's and
+	// a value's) and a node each, and a bucket array of `buckets` pointers with half again for a library that
+	// rounds the count up to a prime.
+	static std::size_t estimate(std::size_t entries, std::size_t bodies, std::size_t body, std::size_t node, std::size_t buckets) noexcept {
+		return entries * (bodies * round(body) + round(node)) + round(buckets * sizeof(void*) * 3 / 2);
 	}
 
-	// One allocation: this header and the first chunk.
-	static Pool* create(std::size_t bytes) {
+	// One allocation: this header and the first chunk, of `bytes` for a map of capacity `keys`.
+	static Pool* create(std::size_t keys, std::size_t bytes) {
 		bytes = round(bytes);
 		const std::size_t self = round(sizeof(Pool));
 		auto mem = static_cast<char*>(::operator new(self + bytes));
-		return ::new (mem) Pool(mem + self, bytes);
+		return ::new (mem) Pool(mem + self, bytes, keys);
+	}
+
+	std::size_t keys() const noexcept {
+		return _keys;
+	}
+
+	// The map's capacity grew to `keys`: the next chunk, made when the room left runs out, also takes `bytes`
+	// for the keys and buckets it adds. Until then the free lists and the room left serve.
+	void grow(std::size_t keys, std::size_t bytes) noexcept {
+		lock();
+		_keys = keys;
+		_next += round(bytes);
+		unlock();
 	}
 
 	void destroy() noexcept {
@@ -666,20 +689,24 @@ public:
 			}
 		}
 		if (static_cast<std::size_t>(_end - _bump) < n) {
-			// A chunk twice the last, or the request's size.
-			std::size_t bytes = std::max(2 * _last, n);
-			Chunk* c;
+			char* p;
 			try {
-				c = static_cast<Chunk*>(::operator new(header + bytes));
+				p = chain(std::max(_next, n));
 			} catch (...) {
 				unlock();
 				throw;
 			}
-			c->next = _chunks;
-			_chunks = c;
-			_bump = reinterpret_cast<char*>(c) + header;
-			_end = _bump + bytes;
-			_last = bytes;
+			++_live;
+			if (_next < n) {
+				// What the estimate did not foresee takes a chunk of its own size, and the room left stays.
+				unlock();
+				return p;
+			}
+			_bump = p + n;
+			_end = p + _next;
+			_next = 0;
+			unlock();
+			return p;
 		}
 		void* p = _bump;
 		_bump += n;

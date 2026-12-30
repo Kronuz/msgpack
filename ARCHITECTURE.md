@@ -26,7 +26,7 @@ That choice is deliberate. Xapiand catches these exceptions through its own hier
 
 A value owns a `Body`: a `msgpack::zone` (the arena that holds the tree), the root `msgpack::object`, and the lazily built index of its maps and arrays. Every child of a map or array shares its parent's zone and root through `shared_ptr`, so a part taken out of a value keeps the whole tree alive. A root born a scalar (nil, a boolean, a number, undefined, so also an empty `MAP()` or `ARRAY()`) has no zone: its object is inline in the body, and `Body::zone()` makes the zone at the first write that needs storage.
 
-**A map's index comes from one pool per map** (docs/mechanisms/map-pool.md). The key and value bodies' control blocks, the hash nodes and the bucket arrays of a map's index are allocated from a `msgpack_detail::Pool` the index holds: its first search makes one allocation, a chunk for max(8, k) keys, and growth chains chunks twice the last. Ownership is unchanged, and every link owns or is weak:
+**A map's index comes from one pool per map** (docs/mechanisms/map-pool.md). The key and value bodies' control blocks, the hash nodes and the bucket arrays of a map's index are allocated from a `msgpack_detail::Pool` the index holds: its first search makes one allocation, a chunk for the map's capacity (k keys for a decoded map), and each growth of the capacity chains one chunk for the keys it adds. Ownership is unchanged, and every link owns or is weak:
 
 | Link | What it owns |
 |---|---|

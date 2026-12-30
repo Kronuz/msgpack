@@ -6,6 +6,25 @@ releases, so entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#msgpack) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-30
+
+### Changed
+
+- A map's pool follows the map's capacity: its first chunk is sized for the capacity (k keys for a decoded map)
+  instead of at least 8 keys, and each growth of the capacity adds what it needs to the next chunk, made when
+  the room left runs out, instead of a chunk twice the last. A decoded map of 1 key holds 800 bytes where it
+  held 5,120, one of 5 keys 3,216 where it held 5,120 (malloc's sizes on macOS: 800 and 3,584 against 5,120), and
+  no pool holds room for keys its map's capacity does not have. A decoded map still indexes in one allocation;
+  k puts into a new map take one chunk per capacity step (15 for 1,000 puts, where they took 7). In Xapiand on
+  C-wiki the 8-key chunks were 11.3 MiB live at the peak where main's per-node allocations were 6.0 MiB.
+  See `docs/mechanisms/map-pool.md`.
+
+### Added
+
+- `msgpack_alloc`'s `pool_bound_after_document`: a decoded document's pool, kept by a part after the document is
+  destroyed, holds at most its capacity's keys at a large map's per-key cost plus a bucket array and a 256-byte
+  header, and nothing once the part goes.
+
 ## 2026-12-24
 
 ### Changed

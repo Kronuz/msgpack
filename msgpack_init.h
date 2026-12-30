@@ -26,10 +26,6 @@
 
 #include "msgpack_class.h"
 
-#ifndef MSGPACK_POOL_MIN_KEYS
-#define MSGPACK_POOL_MIN_KEYS 8
-#endif
-
 inline MsgPack* MsgPack::_init_map(size_t pos) {
 	if (_body->_lock) {
 		assert(!_body->_lock);
@@ -44,25 +40,31 @@ inline MsgPack* MsgPack::_init_map(size_t pos) {
 			THROW(msgpack::type_error, "MAP keys must be of type STR");
 		}
 	}
-	if (pos == _body->_obj->via.map.size && !_body->map.get_allocator().pool) {
-		// Nothing to index yet: the pool waits for the first key.
-	} else if (!_body->map.get_allocator().pool) {
-		// The first key: one chunk for the bodies, nodes and buckets of max(8, capacity) keys (the bake-off
-		// measures other minimums through MSGPACK_POOL_MIN_KEYS).
-		using Node = std::pair<void*, std::size_t>;   // a hash node's next and hash, beside its entry
-		assert(_body->map.empty());
-		auto pool = msgpack_detail::Pool::create(msgpack_detail::Pool::estimate(std::max<size_t>(MSGPACK_POOL_MIN_KEYS, _body->_capacity),
-			2, sizeof(Body) + 4 * sizeof(void*), sizeof(Body::Entry) + sizeof(Node)));
-		_body->map = Body::Table(0, _body->map.hash_function(), _body->map.key_eq(), msgpack_detail::PoolAllocator<Body::Entry>(pool));
-	}
-	if (_body->map.get_allocator().pool) {
-		// A power-of-two bucket count (at least 4) lets libc++ mask a hash instead of dividing it, and its
-		// growth keeps doubling; other libraries take the next prime as reserve would. The buckets only grow:
-		// the pool keeps an outgrown array until it goes, so a shrink would strand one per refill.
-		const auto buckets = std::bit_ceil(std::max<size_t>(4, _body->_capacity));
-		if (buckets > _body->map.bucket_count()) {
-			_body->map.rehash(buckets);
+	// The pool's chunks follow the map's capacity, as its entries' storage does: the first at the first key
+	// sized for the capacity, so a decoded map of k keys indexes in one allocation, and one more chunk each
+	// time the capacity grows, for the keys it adds and the larger bucket array. A power-of-two bucket count
+	// (at least 4) lets libc++ mask a hash instead of dividing it, and other libraries take the next prime as
+	// reserve would. The buckets only grow: an outgrown array stays in its chunk, so a shrink would strand one
+	// per refill.
+	using Node = std::pair<void*, std::size_t>;   // a hash node's next and hash, beside its entry
+	const auto pool = _body->map.get_allocator().pool;
+	const auto capacity = std::max(_body->_capacity, _body->size());
+	const auto buckets = std::bit_ceil(std::max<size_t>(4, capacity));
+	const auto bytes = [&](size_t keys, size_t array) {
+		return msgpack_detail::Pool::estimate(keys, 2, sizeof(Body) + 4 * sizeof(void*), sizeof(Body::Entry) + sizeof(Node),
+			buckets > _body->map.bucket_count() ? array : 0);
+	};
+	if (pool) {
+		if (capacity > pool->keys()) {
+			pool->grow(capacity, bytes(capacity - pool->keys(), buckets));
 		}
+	} else if (pos < _body->_obj->via.map.size) {
+		assert(_body->map.empty());
+		_body->map = Body::Table(0, _body->map.hash_function(), _body->map.key_eq(),
+			msgpack_detail::PoolAllocator<Body::Entry>(msgpack_detail::Pool::create(capacity, bytes(capacity, buckets))));
+	}
+	if (_body->map.get_allocator().pool && buckets > _body->map.bucket_count()) {
+		_body->map.rehash(buckets);
 	}
 	// A new key's bodies, made by try_emplace only when the key is not in the index: one hash and one probe.
 	struct NewEntry {

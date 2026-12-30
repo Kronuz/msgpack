@@ -12,17 +12,21 @@ Ownership is the one `MsgPack` always had; only where the memory comes from chan
 from a pool of its own, `msgpack_detail::Pool`:
 
 ```text
-map body ── map (PoolIndex) ──hold──> Pool ── chunk ── chunk (twice the last) ── ...
+map body ── map (PoolIndex) ──hold──> Pool ── chunk ── chunk (one per capacity step) ── ...
                 │                      ^
                 └─ entry: key, value ──┘ each pooled allocation is one count (_live)
 ```
 
-- **One allocation for a map's first search.** `_init_map` makes the pool at the map's first key: one
-  `operator new` for the pool's header and a first chunk sized for max(8, k) keys (two `allocate_shared<Body>`
-  control blocks, a hash node and the bucket pointers per key, `Pool::estimate`). So a decoded map of k keys
-  indexes in one allocation, and up to 8 puts into a new map stay in it. A map grown past its chunk chains one twice
-  the last, so k keys put one by one take ceil(log2(k / 8 + 1)) chunks (1, 1, 2 and 7 for 1, 8, 9 and 1,000).
-  `MSGPACK_POOL_MIN_KEYS` sets the 8.
+- **Chunks follow the map's capacity.** `_init_map` makes the pool at the map's first key: one `operator new`
+  for the pool's header and a first chunk sized for the map's capacity (two `allocate_shared<Body>` control
+  blocks and a hash node per key, and a bucket array of bit_ceil(max(4, capacity)) pointers with half again for
+  a library that rounds to a prime, `Pool::estimate`). A decoded map's capacity is its size, so a map of k keys
+  indexes in one allocation and holds nothing for keys it does not have. Each time the capacity grows (by
+  `MSGPACK_GROWTH_FACTOR`, as the entries' storage does) `Pool::grow` adds the keys it adds and the larger
+  bucket array to the next chunk, which is made when the room left runs out: k puts into a new map take one
+  chunk per capacity step (4, 6, 9, 13, ...), a decoded map given one put one more for its new capacity's keys,
+  and an erase and a put that grow the capacity take none while the free lists serve. A request the estimate
+  did not foresee gets a chunk of its own size, and the bump keeps the room it had.
 - **Free lists for single objects.** A freed control block or node goes on its size's free list
   (`Pool::deallocate`), which the next allocation of that size pops: erase-and-put and refills reuse memory.
 - **Buckets only grow.** A fill rehashes only when bit_ceil(max(4, capacity)) is over the bucket count. A map
@@ -69,14 +73,20 @@ with it there (`test/map_pool_test.cc`, `test_parts_released_on_other_threads`, 
 ## What it costs
 
 Each pooled allocation takes the lock; per new key that is about 18 atomic read-modify-writes with the bodies'
-own counts. A map's first chunk is sized for at least 8 keys and growth doubles, so a pool holds more than main's
-per-node allocations did, up to its map's peak; freed nodes return to the system only when the pool goes.
+own counts. A pool holds what main's per-node allocations held for its map's capacity plus one header and the
+outgrown bucket arrays: the capacity runs at most `MSGPACK_GROWTH_FACTOR` (1.5) ahead of the keys, and freed nodes
+return to the system only when the pool goes.
+
+An 8-key first chunk (the pool's first form) held 5,632 bytes for every map of 8 keys or fewer: at C-wiki's peak
+in Xapiand 2,113 such pools, 11.3 MiB, where main held 6.0 MiB for the same maps (Xapiand
+`docs/perf/footprint-regression.md`, mechanism 2).
 
 ## Tests and mutants
 
 | Rule | Test | Fails at |
 |---|---|---|
-| One allocation per map's first search; puts chain chunks; a scalar has no zone | `msgpack_alloc` (`map_pool`, `scalars`) | main: 3k + 1 per map, a zone per scalar |
+| One allocation per map's first search; puts chain a chunk per capacity step; a scalar has no zone | `msgpack_alloc` (`map_pool`, `scalars`) | main: 3k + 1 per map, a zone per scalar |
+| A pool holds at most its capacity's keys at a large map's per-key cost, plus a bucket array and a header, while a part keeps it past its document, and nothing once the part goes | `msgpack_alloc` (`pool_bound_after_document`) | an 8-key first chunk |
 | A part keeps its pool | `msgpack_map_pool` (`test_parts_kept_past_their_map`), AddressSanitizer | `Pool::release()` destroying the pool while `_live` is not 0 |
 | Allocations equal frees | `msgpack_alloc` (`balanced` around every case) | the table never giving its hold back |
 | Buckets only grow | `msgpack_alloc` ("a value refilled with maps of alternating sizes") | a rehash to bit_ceil(capacity) on every fill |

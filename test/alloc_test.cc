@@ -11,7 +11,9 @@
 #define NDEBUG
 #endif
 
+#include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +32,7 @@
 static std::atomic<std::size_t> g_allocations{0};
 static std::atomic<std::size_t> g_bytes{0};
 static std::atomic<std::size_t> g_news{0};   // operator new calls alone: bodies, hash nodes, pools
+static std::atomic<long> g_new_bytes{0};     // operator new's bytes not freed yet: a pool's, not a zone's
 static std::atomic<long> g_live{0};          // allocations not freed yet
 static std::atomic<long> g_new_live{0};      // operator new's alone: a pool's chunks, not a zone's
 
@@ -69,14 +72,19 @@ static void counted_free(void* p) {
 	std::free(p);
 }
 
+// Each operator new keeps its size in a header before the block, so a delete takes its bytes back.
+static constexpr std::size_t new_header = alignof(std::max_align_t);
+
 void* operator new(std::size_t n) {
 	++g_allocations;
 	++g_news;
 	g_bytes += n;
-	if (void* p = std::malloc(n ? n : 1)) {
+	if (void* p = std::malloc(new_header + n)) {
 		++g_live;
 		++g_new_live;
-		return p;
+		g_new_bytes += long(n);
+		*static_cast<std::size_t*>(p) = n;
+		return static_cast<char*>(p) + new_header;
 	}
 	throw std::bad_alloc();
 }
@@ -84,6 +92,8 @@ void* operator new(std::size_t n) {
 void operator delete(void* p) noexcept {
 	if (p) {
 		--g_new_live;
+		p = static_cast<char*>(p) - new_header;
+		g_new_bytes -= long(*static_cast<std::size_t*>(p));
 	}
 	counted_free(p);
 }
@@ -126,6 +136,14 @@ static std::size_t bytes(F&& f) {
 	std::size_t before = g_bytes;
 	f();
 	return g_bytes - before;
+}
+
+
+template <typename F>
+static long new_bytes(F&& f) {
+	const long before = g_new_bytes;
+	f();
+	return g_new_bytes - before;
 }
 
 
@@ -182,20 +200,9 @@ static std::string nested_wire(int b, int e) {
 }
 
 
-// The chunks of a map grown by k puts: a first chunk of 8 keys, then each one twice the one before,
-// ceil(log2(k / 8 + 1)).
-static std::size_t chained_chunks(std::size_t k) {
-	std::size_t chunks = 0;
-	for (std::size_t room = 0, cap = 8; room < k; room += cap, cap *= 2) {
-		++chunks;
-	}
-	return chunks;
-}
-
-
-// A map's index is one pool chunk (two bodies a key, its nodes and buckets), so a search of a decoded map
-// of k keys allocates once; puts into a new map fill a first chunk of 8 keys and then chain chunks twice
-// the size; and every chunk goes when the map goes.
+// A map's index is one pool chunk (two bodies a key, its nodes and buckets) sized for the map's capacity, so a
+// search of a decoded map of k keys allocates once; puts into a new map take one chunk each time the map's
+// capacity grows (as its entries' storage does); and every chunk goes when the map goes.
 static void map_pool() {
 	for (std::size_t k : {std::size_t(1), std::size_t(8), std::size_t(9), std::size_t(1000)}) {
 		const std::string wire = keys_wire(k);
@@ -219,14 +226,19 @@ static void map_pool() {
 			for (std::size_t i = 0; i < k; ++i) {
 				keys.push_back(std::string("k") + std::to_string(i));
 			}
+			std::size_t capacities = 0;
 			const std::size_t grown = news([&] {
-				for (std::size_t i = 0; i < k; ++i) {
+				for (std::size_t i = 0, capacity = 0; i < k; ++i) {
 					m.put(keys[i], i);
+					if (m.capacity() != capacity) {
+						capacity = m.capacity();
+						++capacities;
+					}
 				}
 			});
 			// The first put also makes the map's zone, one operator new (its chunks are malloc's).
-			std::printf("%zu puts into a new map: %zu allocations, the zone and %zu chunks expected\n", k, grown, chained_chunks(k));
-			CHECK(grown == 1 + chained_chunks(k));
+			std::printf("%zu puts into a new map: %zu allocations, the zone and %zu chunks expected\n", k, grown, capacities);
+			CHECK(grown == 1 + capacities);
 			CHECK(m.size() == k);
 			for (std::size_t i = 0; i < k; ++i) {
 				CHECK(m.at(keys[i]).u64() == i);
@@ -347,6 +359,71 @@ static void map_pool() {
 	});
 
 	std::printf("map pool OK\n");
+}
+
+
+// The most a map's pool may hold for a map of capacity c: per key what a key costs in a decoded map of 1,024
+// keys (its two bodies, its node and its share of the buckets), a bucket array of bit_ceil(max(4, c))
+// pointers with half again for a library that takes the next prime, and 256 bytes for the pool's header. A
+// small map costs per key what a large one does: nothing is held for keys the map does not have.
+static std::size_t pool_bound(std::size_t c) {
+	static const std::size_t per_key = [] {
+		MsgPack big = MsgPack::unserialize(keys_wire(1024));
+		return new_bytes([&] { CHECK(big.find("k0") != big.end()); }) / 1024;
+	}();
+	return c * std::size_t(per_key) + std::bit_ceil(std::max<std::size_t>(4, c)) * sizeof(void*) * 3 / 2 + 256;
+}
+
+
+// A document's pool after the document is destroyed: nothing when no part of it is kept, and at most
+// pool_bound(capacity) while a part keeps it, for decoded maps of 1 to 16 keys and 100, searched as they were
+// decoded and after one put (an index's own field, as Xapiand puts into a decoded document).
+static void pool_bound_after_document() {
+	// A part keeps its document's zone object and, through its weak parent link, the document's control block:
+	// the bytes a decoded document holds before any search, its storage and not the pool's.
+	const long root = [] {
+		const long before = g_new_bytes;
+		MsgPack doc = MsgPack::unserialize(keys_wire(1));
+		return g_new_bytes - before;
+	}();
+	for (std::size_t k = 1; k <= 101; k += (k < 16 ? 1 : 84)) {
+		const std::string wire = keys_wire(k);
+		for (const bool put : {false, true}) {
+			balanced("a document's pool after the document", [&] {
+				std::optional<MsgPack> part;
+				std::size_t capacity = 0;
+				const long before = g_new_bytes;
+				{
+					MsgPack doc = MsgPack::unserialize(wire);
+					CHECK(doc.find("k0") != doc.end());
+					if (put) {
+						doc.put("extra", 1);
+					}
+					capacity = doc.capacity();
+					part.emplace(std::move(doc.at("k0")));
+				}
+				// The document is gone; what operator new still holds past `root` is the pool its part keeps.
+				const std::size_t held = std::size_t(g_new_bytes - before - root);
+				std::printf("a document of %zu keys%s, capacity %zu: its pool holds %zu bytes past it, at most %zu\n",
+					k, put ? " and one put" : "", capacity, held, pool_bound(capacity));
+				if (held > pool_bound(capacity)) {
+					std::printf("FAIL: the pool of a document of %zu keys%s holds %zu bytes, over %zu\n", k, put ? " and one put" : "",
+						held, pool_bound(capacity));
+				}
+				CHECK(held <= pool_bound(capacity));
+				CHECK(part->u64() == 0);
+				part.reset();
+			});
+			balanced("a document's pool, nothing kept", [&] {
+				MsgPack doc = MsgPack::unserialize(wire);
+				CHECK(doc.find("k0") != doc.end());
+				if (put) {
+					doc.put("extra", 1);
+				}
+			});
+		}
+	}
+	std::printf("pool bound OK\n");
 }
 
 
@@ -480,6 +557,7 @@ int main() {
 	CHECK(old_doc.to_string(2) == new_doc.to_string(2));
 
 	map_pool();
+	pool_bound_after_document();
 	scalars();
 
 	std::printf("msgpack allocations OK\n");
