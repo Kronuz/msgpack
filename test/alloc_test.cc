@@ -556,8 +556,8 @@ int main() {
 	CHECK(old_doc.to_string() == new_doc.to_string());
 	CHECK(old_doc.to_string(2) == new_doc.to_string(2));
 
-	map_pool();
 	pool_bound_after_document();
+	map_pool();
 	scalars();
 
 	std::printf("msgpack allocations OK\n");
