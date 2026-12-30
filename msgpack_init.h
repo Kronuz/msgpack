@@ -61,7 +61,7 @@ inline MsgPack* MsgPack::_init_map(size_t pos) {
 	} else if (pos < _body->_obj->via.map.size) {
 		assert(_body->map.empty());
 		_body->map = Body::Table(0, _body->map.hash_function(), _body->map.key_eq(),
-			msgpack_detail::PoolAllocator<Body::Entry>(msgpack_detail::Pool::create(capacity, bytes(capacity, buckets))));
+			msgpack_detail::PoolAllocator<Body::Entry>(msgpack_detail::Pool::create(std::max<size_t>(8, capacity), bytes(std::max<size_t>(8, capacity), std::bit_ceil(std::max<size_t>(8, capacity))))));
 	}
 	if (_body->map.get_allocator().pool && buckets > _body->map.bucket_count()) {
 		_body->map.rehash(buckets);
