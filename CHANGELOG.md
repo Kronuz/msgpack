@@ -16,7 +16,8 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
   held 5,120, one of 5 keys 3,216 where it held 5,120 (malloc's sizes on macOS: 800 and 3,584 against 5,120), and
   no pool holds room for keys its map's capacity does not have. A decoded map still indexes in one allocation;
   k puts into a new map take at most one chunk per capacity step (15 for 1,000 puts with libc++, where they
-  took 7). In Xapiand on C-wiki the 8-key chunks were 11.3 MiB live at the peak where main's per-node allocations were 6.0 MiB.
+  took 7). In Xapiand on C-wiki the 8-key chunks were 11.3 MiB live at the peak where main's per-node
+  allocations were 6.0 MiB.
   See `docs/mechanisms/map-pool.md`.
 
 ### Added
